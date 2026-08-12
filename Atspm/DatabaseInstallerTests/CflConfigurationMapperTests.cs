@@ -264,6 +264,17 @@ public class CflConfigurationMapperTests
         Assert.Contains(
             Assert.Single(Assert.Single(inserted.Approaches).Detectors).DetectionTypes,
             detectionType => detectionType.Id == DetectionTypes.B);
+        var kafkaConfiguration = await context.DeviceConfigurations.SingleAsync();
+        Assert.Equal("Kafka", kafkaConfiguration.Description);
+        Assert.Equal(TransportProtocols.Unknown, kafkaConfiguration.Protocol);
+        var kafkaDevice = await context.Devices.SingleAsync();
+        Assert.Equal("KAFKA-SEM-1005", kafkaDevice.DeviceIdentifier);
+        Assert.Equal(DeviceTypes.SignalController, kafkaDevice.DeviceType);
+        Assert.Equal(DeviceStatus.Active, kafkaDevice.DeviceStatus);
+        Assert.True(kafkaDevice.LoggingEnabled);
+        Assert.Equal("0.0.0.0", kafkaDevice.Ipaddress);
+        Assert.Equal(kafkaConfiguration.Id, kafkaDevice.DeviceConfigurationId);
+        Assert.Equal(inserted.Id, kafkaDevice.LocationId);
 
         context.Devices.Add(new Device
         {
@@ -281,6 +292,8 @@ public class CflConfigurationMapperTests
         Assert.Equal(0, secondResult.InsertCount);
         Assert.Equal(1, secondResult.UnchangedCount);
         Assert.Equal(1, await context.Locations.CountAsync());
+        Assert.Equal(1, await context.DeviceConfigurations.CountAsync());
+        Assert.Equal(2, await context.Devices.CountAsync());
 
         context.ChangeTracker.Clear();
         var versionService = CreateImportService(
@@ -298,7 +311,8 @@ public class CflConfigurationMapperTests
         var latest = await context.Locations.OrderByDescending(location => location.Start).FirstAsync();
         Assert.Equal("US 17/92 & Updated Ramp", latest.PrimaryName);
         Assert.Equal(LocationVersionActions.NewVersion, latest.VersionAction);
-        Assert.Equal(latest.Id, (await context.Devices.SingleAsync()).LocationId);
+        Assert.All(await context.Devices.ToListAsync(), device => Assert.Equal(latest.Id, device.LocationId));
+        Assert.Equal(1, await context.DeviceConfigurations.CountAsync());
     }
 
     private static ImportCflConfigHostedService CreateImportService(

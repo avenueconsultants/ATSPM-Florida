@@ -40,6 +40,8 @@ public sealed class ImportCflConfigHostedService : IHostedService
 {
     private const string DefaultAreaName = "Default Area";
     private const string DefaultRegionName = "Default Region";
+    private const string KafkaConfigurationName = "Kafka";
+    private const string KafkaDevicePrefix = "KAFKA-";
     private const int MaximumLoggedIssues = 200;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -113,12 +115,15 @@ public sealed class ImportCflConfigHostedService : IHostedService
         var insertCount = pending.Count(item => item.ExistingLocation is null);
         var versionCount = pending.Count - insertCount;
         var unchangedCount = plan.Locations.Count - pending.Count;
+        var kafkaPreflight = await GetKafkaPreflightAsync(plan.Locations, cancellationToken);
 
         _logger.LogInformation(
-            "CFL import preflight: {InsertCount} new locations, {VersionCount} new versions, {UnchangedCount} existing or unchanged locations.",
+            "CFL import preflight: {InsertCount} new locations, {VersionCount} new versions, {UnchangedCount} existing or unchanged locations, {DeviceCount} new Kafka devices, Kafka configuration creation required: {CreateKafkaConfiguration}.",
             insertCount,
             versionCount,
-            unchangedCount);
+            unchangedCount,
+            kafkaPreflight.MissingDeviceCount,
+            !kafkaPreflight.ConfigurationExists);
 
         if (_configuration.DryRun)
         {
@@ -131,7 +136,9 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 true);
         }
 
-        if (pending.Count == 0)
+        if (pending.Count == 0 &&
+            kafkaPreflight.MissingDeviceCount == 0 &&
+            kafkaPreflight.ConfigurationExists)
         {
             _logger.LogInformation("The target database is already up to date for the selected import mode.");
             return new CflImportExecutionResult(
@@ -142,7 +149,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 false);
         }
 
-        await WritePendingLocationsAsync(pending, cancellationToken);
+        await WritePendingLocationsAsync(pending, plan.Locations, cancellationToken);
         _logger.LogInformation(
             "CFL configuration import completed: added {InsertCount} locations and {VersionCount} location versions.",
             insertCount,
@@ -318,9 +325,36 @@ public sealed class ImportCflConfigHostedService : IHostedService
 
     private async Task WritePendingLocationsAsync(
         List<PendingLocationWrite> pending,
+        IReadOnlyCollection<CflMappedLocation> mappedLocations,
         CancellationToken cancellationToken)
     {
         await using var transaction = await _configContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var kafkaConfiguration = await _configContext.DeviceConfigurations
+            .FirstOrDefaultAsync(
+                configuration => configuration.Description.ToUpper() == KafkaConfigurationName.ToUpper(),
+                cancellationToken);
+        if (kafkaConfiguration is null)
+        {
+            kafkaConfiguration = new DeviceConfiguration
+            {
+                Description = KafkaConfigurationName,
+                Notes = "Shared configuration for Kafka-backed event logging.",
+                Protocol = TransportProtocols.Unknown,
+                Port = 0,
+                Path = null,
+                Query = [],
+                ConnectionProperties = new Dictionary<string, object>(),
+                ConnectionTimeout = 2000,
+                OperationTimeout = 2000,
+                LoggingOffset = 0,
+                Decoders = [],
+                UserName = null,
+                Password = null,
+                CreatedBy = "DatabaseInstaller.import-cfl-config"
+            };
+            _configContext.DeviceConfigurations.Add(kafkaConfiguration);
+        }
 
         var defaultArea = await _configContext.Areas
             .FirstOrDefaultAsync(area => area.Name == DefaultAreaName, cancellationToken);
@@ -427,9 +461,112 @@ public sealed class ImportCflConfigHostedService : IHostedService
             }
         }
 
+        var locationIdentifiers = mappedLocations
+            .Select(item => item.Location.LocationIdentifier)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var normalizedLocationIdentifiers = locationIdentifiers
+            .Select(identifier => identifier.ToUpperInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        var targetLocations = await _configContext.Locations
+            .Where(location => normalizedLocationIdentifiers.Contains(location.LocationIdentifier.ToUpper()))
+            .ToListAsync(cancellationToken);
+        var targetLocationsByIdentifier = targetLocations
+            .Where(location => location.VersionAction != LocationVersionActions.Delete)
+            .GroupBy(location => location.LocationIdentifier, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(location => location.Start).ThenByDescending(location => location.Id).First(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var expectedDeviceIdentifiers = locationIdentifiers
+            .Select(BuildKafkaDeviceIdentifier)
+            .Select(identifier => identifier.ToUpperInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        var existingKafkaDevices = await _configContext.Devices
+            .Where(device => expectedDeviceIdentifiers.Contains(device.DeviceIdentifier.ToUpper()))
+            .ToListAsync(cancellationToken);
+        var kafkaDevicesByIdentifier = existingKafkaDevices
+            .GroupBy(device => device.DeviceIdentifier, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var newDeviceCount = 0;
+        foreach (var locationIdentifier in locationIdentifiers)
+        {
+            if (!targetLocationsByIdentifier.TryGetValue(locationIdentifier, out var targetLocation))
+            {
+                throw new InvalidOperationException(
+                    $"The target location for Kafka device {locationIdentifier} could not be resolved.");
+            }
+
+            var deviceIdentifier = BuildKafkaDeviceIdentifier(locationIdentifier);
+            if (kafkaDevicesByIdentifier.TryGetValue(deviceIdentifier, out var matchingDevices))
+            {
+                if (matchingDevices.Count > 1)
+                {
+                    _logger.LogWarning(
+                        "Found {Count} existing devices with identifier {DeviceIdentifier}; all were moved to the latest location version and no additional device was created.",
+                        matchingDevices.Count,
+                        deviceIdentifier);
+                }
+
+                foreach (var matchingDevice in matchingDevices)
+                {
+                    matchingDevice.LocationId = targetLocation.Id;
+                }
+
+                continue;
+            }
+
+            _configContext.Devices.Add(new Device
+            {
+                DeviceIdentifier = deviceIdentifier,
+                DeviceProperties = new Dictionary<string, object>(),
+                LoggingEnabled = true,
+                Ipaddress = "0.0.0.0",
+                DeviceStatus = DeviceStatus.Active,
+                DeviceType = DeviceTypes.SignalController,
+                Notes = "Created by the CFL configuration importer for Kafka event logging.",
+                LocationId = targetLocation.Id,
+                DeviceConfigurationId = kafkaConfiguration.Id,
+                CreatedBy = "DatabaseInstaller.import-cfl-config"
+            });
+            newDeviceCount++;
+        }
+
         await _configContext.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+
+        _logger.LogInformation(
+            "Ensured one Kafka device identifier per imported signal; created {Count} new devices.",
+            newDeviceCount);
     }
+
+    private async Task<KafkaPreflight> GetKafkaPreflightAsync(
+        IEnumerable<CflMappedLocation> mappedLocations,
+        CancellationToken cancellationToken)
+    {
+        var expectedDeviceIdentifiers = mappedLocations
+            .Select(location => BuildKafkaDeviceIdentifier(location.Location.LocationIdentifier))
+            .Select(identifier => identifier.ToUpperInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        var existingDeviceIdentifiers = await _configContext.Devices
+            .Where(device => expectedDeviceIdentifiers.Contains(device.DeviceIdentifier.ToUpper()))
+            .Select(device => device.DeviceIdentifier)
+            .ToListAsync(cancellationToken);
+        var existingDeviceIdentifierSet = existingDeviceIdentifiers
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var configurationExists = await _configContext.DeviceConfigurations
+            .AnyAsync(
+                configuration => configuration.Description.ToUpper() == KafkaConfigurationName.ToUpper(),
+                cancellationToken);
+
+        return new KafkaPreflight(
+            expectedDeviceIdentifiers.Count(identifier => !existingDeviceIdentifierSet.Contains(identifier)),
+            configurationExists);
+    }
+
+    private static string BuildKafkaDeviceIdentifier(string locationIdentifier) =>
+        $"{KafkaDevicePrefix}{locationIdentifier}";
 
     private static void PreserveDetectorConfiguration(Location mapped, Location existing)
     {
@@ -484,4 +621,8 @@ public sealed class ImportCflConfigHostedService : IHostedService
     private sealed record PendingLocationWrite(
         CflMappedLocation MappedLocation,
         Location? ExistingLocation);
+
+    private sealed record KafkaPreflight(
+        int MissingDeviceCount,
+        bool ConfigurationExists);
 }

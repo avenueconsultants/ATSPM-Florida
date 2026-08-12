@@ -115,10 +115,13 @@ and quarantines rows with missing detector channels or conflicting phase assignm
 - `insert-only` never modifies a location identifier that already exists.
 - `version` skips unchanged locations and creates a new ATSPM version when mapped configuration changed.
 - Existing devices are moved to a newly created location version.
+- A shared device configuration named `Kafka` is created when it does not exist. Its protocol is `Unknown` so ATSPM's polling downloader does not try to connect to Kafka-backed devices.
+- One active, logging-enabled `SignalController` device is created per canonical signal with identifier `KAFKA-{LocationIdentifier}` and IP address `0.0.0.0`.
+- Existing Kafka device identifiers are reused and moved to the latest location version without overwriting their settings.
 - Existing detector detection types and tuning fields are preserved when their generated detector identifiers match.
 - Missing signals in the source feed are never deleted or disabled.
 - Every new detector receives the Basic detection type. Other detection types must be configured separately because the source feed does not identify ATSPM metric roles reliably.
-- Controller manufacturer, model, and firmware are read by the feed adapter but are not used to create logging devices because the feed supplies no IP address, protocol, credentials, or log path.
+- Controller manufacturer, model, and firmware are read by the feed adapter but are not applied to the Kafka logging devices.
 
 ### Examples
 
