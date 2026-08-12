@@ -30,6 +30,7 @@ Command-line arguments override values from `appsettings.json` and user secrets.
 | `transfer-daily-hourly` | Convert daily compressed logs to hourly compressed logs |
 | `setup-test` | Seed test data using `devices.json` |
 | `copy-sql` | Copy event logs from SQL Server into PostgreSQL |
+| `import-cfl-config` | Import CFL Smart Roads' flattened ATSPM location feed |
 
 ## `update`
 
@@ -92,6 +93,54 @@ dotnet run --project DatabaseInstaller -- transfer-config \
   --api-base-url "https://atspm.udot.utah.gov/config/" \
   --api-key "<key>" \
   --update-locations true
+```
+
+## `import-cfl-config`
+
+Imports the flattened location, approach, and detector configuration exposed by CFL Smart Roads.
+The importer groups rows into ATSPM locations, phase approaches, and detectors; removes exact duplicates;
+and quarantines rows with missing detector channels or conflicting phase assignments.
+
+### Options
+
+- `--url` defaults to `https://icmstat.cflsmartroads.com/api/atspm-configuration`
+- `--mode` accepts `insert-only` (the default) or `version`
+- `--effective-date` sets the start of imported location versions; the current UTC time is used by default
+- `--agency` limits the import to an exact, case-insensitive `operating_agency` match
+- `--dry-run` downloads, validates, and compares without writing
+- `--strict` aborts without writing when the feed contains any validation errors
+
+### Notes
+
+- `insert-only` never modifies a location identifier that already exists.
+- `version` skips unchanged locations and creates a new ATSPM version when mapped configuration changed.
+- Existing devices are moved to a newly created location version.
+- Existing detector detection types and tuning fields are preserved when their generated detector identifiers match.
+- Missing signals in the source feed are never deleted or disabled.
+- Every new detector receives the Basic detection type. Other detection types must be configured separately because the source feed does not identify ATSPM metric roles reliably.
+- Controller manufacturer, model, and firmware are read by the feed adapter but are not used to create logging devices because the feed supplies no IP address, protocol, credentials, or log path.
+
+### Examples
+
+Preview an import:
+
+```bash
+dotnet run --project DatabaseInstaller -- import-cfl-config --dry-run
+```
+
+Insert new Seminole County locations only:
+
+```bash
+dotnet run --project DatabaseInstaller -- import-cfl-config \
+  --agency "Seminole County"
+```
+
+Create new versions for changed locations:
+
+```bash
+dotnet run --project DatabaseInstaller -- import-cfl-config \
+  --mode version \
+  --effective-date "2026-08-12T00:00:00Z"
 ```
 
 ## `transfer`
