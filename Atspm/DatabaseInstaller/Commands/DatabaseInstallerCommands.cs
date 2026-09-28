@@ -33,6 +33,7 @@ namespace DatabaseInstaller.Commands
             AddCommand(TransferDailyToHourlyEventLogsCommand);
             AddCommand(SetupTestCommand);
             AddCommand(ImportCflConfigCommand);
+            AddCommand(ExportCflConfigCommand);
         }
 
         public UpdateCommand UpdateCommand { get; set; } = new UpdateCommand();
@@ -44,6 +45,7 @@ namespace DatabaseInstaller.Commands
         public TransferDailyToHourlyEventLogsCommand TransferDailyToHourlyEventLogsCommand { get; set; } = new TransferDailyToHourlyEventLogsCommand();
         public SetupTestCommand SetupTestCommand { get; set; } = new SetupTestCommand();
         public ImportCflConfigCommand ImportCflConfigCommand { get; set; } = new ImportCflConfigCommand();
+        public ExportCflConfigCommand ExportCflConfigCommand { get; set; } = new ExportCflConfigCommand();
 
     }
 }

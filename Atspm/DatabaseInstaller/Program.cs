@@ -63,6 +63,7 @@ cmdBuilder.UseHost(hostBuilder =>
         services.Configure<TransferCommandConfiguration>(hostContext.Configuration.GetSection(nameof(TransferCommandConfiguration)));
         services.Configure<TransferConfigCommandConfiguration>(hostContext.Configuration.GetSection(nameof(TransferConfigCommandConfiguration)));
         services.Configure<ImportCflConfigCommandConfiguration>(hostContext.Configuration.GetSection(nameof(ImportCflConfigCommandConfiguration)));
+        services.Configure<ExportCflConfigCommandConfiguration>(hostContext.Configuration.GetSection(nameof(ExportCflConfigCommandConfiguration)));
 
     });
 },

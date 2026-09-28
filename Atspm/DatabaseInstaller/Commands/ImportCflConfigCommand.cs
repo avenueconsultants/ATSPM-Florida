@@ -32,6 +32,7 @@ public sealed class ImportCflConfigCommand : Command, ICommandOption<ImportCflCo
         : base("import-cfl-config", "Import flattened CFL Smart Roads location configuration into ATSPM")
     {
         AddOption(UrlOption);
+        AddOption(FileOption);
         AddOption(ModeOption);
         AddOption(EffectiveDateOption);
         AddOption(AgencyOption);
@@ -44,10 +45,14 @@ public sealed class ImportCflConfigCommand : Command, ICommandOption<ImportCflCo
         () => DefaultUrl,
         "CFL Smart Roads ATSPM configuration endpoint");
 
+    public Option<string?> FileOption { get; } = new(
+        "--file",
+        "Read CFL configuration from a local JSON file instead of --url");
+
     public Option<string> ModeOption { get; } = new(
         "--mode",
         () => "insert-only",
-        "Import mode: insert-only or version");
+        "Import mode: insert-only, version, or update");
 
     public Option<DateTime?> EffectiveDateOption { get; } = new(
         "--effective-date",
@@ -69,6 +74,7 @@ public sealed class ImportCflConfigCommand : Command, ICommandOption<ImportCflCo
     {
         var binder = new ModelBinder<ImportCflConfigCommandConfiguration>();
         binder.BindMemberFromValue(configuration => configuration.Url, UrlOption);
+        binder.BindMemberFromValue(configuration => configuration.File, FileOption);
         binder.BindMemberFromValue(configuration => configuration.Mode, ModeOption);
         binder.BindMemberFromValue(configuration => configuration.EffectiveDate, EffectiveDateOption);
         binder.BindMemberFromValue(configuration => configuration.Agency, AgencyOption);
@@ -89,6 +95,7 @@ public sealed class ImportCflConfigCommand : Command, ICommandOption<ImportCflCo
 public sealed class ImportCflConfigCommandConfiguration
 {
     public string Url { get; set; } = ImportCflConfigCommand.DefaultUrl;
+    public string? File { get; set; }
     public string Mode { get; set; } = "insert-only";
     public DateTime? EffectiveDate { get; set; }
     public string? Agency { get; set; }

@@ -17,6 +17,7 @@
 
 using DatabaseInstaller.Models;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Utah.Udot.Atspm.Data.Enums;
 using Utah.Udot.Atspm.Data.Models;
 
@@ -36,10 +37,16 @@ public sealed record CflImportIssue(
 
 public readonly record struct CflPhase(int Number, bool IsOverlap, bool HasUnsupportedRightSuffix);
 
+public sealed record CflControllerConfiguration(
+    string Manufacturer,
+    string Model,
+    string Firmware);
+
 public sealed class CflMappedLocation
 {
     public required Location Location { get; init; }
     public required string JurisdictionName { get; init; }
+    public CflControllerConfiguration? ControllerConfiguration { get; init; }
 }
 
 public sealed class CflImportPlan
@@ -93,9 +100,43 @@ public sealed class CflConfigurationMapper
                 "A feed row without signal_id was skipped.");
         }
 
-        var signalGroups = distinctRows
+        var identifiedRows = distinctRows
             .Where(row => !string.IsNullOrWhiteSpace(row.SignalId))
-            .GroupBy(row => row.SignalId!.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Select(row => new
+            {
+                Row = row,
+                OriginalSignalId = row.SignalId!.Trim(),
+                CanonicalSignalId = CanonicalizeSignalIdentifier(row.SignalId)
+            })
+            .ToList();
+
+        var collidingIdentifiers = identifiedRows
+            .GroupBy(row => row.CanonicalSignalId, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group
+                .Select(row => row.OriginalSignalId)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Skip(1)
+                .Any())
+            .ToDictionary(
+                group => group.Key,
+                group => group.Select(row => row.OriginalSignalId).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (var collision in collidingIdentifiers)
+        {
+            var collisionRowCount = identifiedRows.Count(row =>
+                string.Equals(row.CanonicalSignalId, collision.Key, StringComparison.OrdinalIgnoreCase));
+            plan.SkippedRowCount += collisionRowCount;
+            plan.Issues.Add(new CflImportIssue(
+                CflImportIssueSeverity.Error,
+                "signal-id-collision",
+                collision.Key,
+                $"signal_id values {string.Join(", ", collision.Value)} all canonicalize to {collision.Key}; all {collisionRowCount} rows were quarantined."));
+        }
+
+        var signalGroups = identifiedRows
+            .Where(row => !collidingIdentifiers.ContainsKey(row.CanonicalSignalId))
+            .GroupBy(row => row.CanonicalSignalId, row => row.Row, StringComparer.OrdinalIgnoreCase)
             .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase);
 
         foreach (var signalGroup in signalGroups)
@@ -105,6 +146,15 @@ public sealed class CflConfigurationMapper
 
         return plan;
     }
+
+    /// <summary>
+    /// Converts CFL signal identifiers such as SEM-1005 to the seven-character
+    /// identifier carried as the Kafka message key.
+    /// </summary>
+    public static string CanonicalizeSignalIdentifier(string? signalId) =>
+        string.IsNullOrWhiteSpace(signalId)
+            ? string.Empty
+            : signalId.Trim().Replace("-", string.Empty, StringComparison.Ordinal).ToUpperInvariant();
 
     public static bool TryParsePhase(string? value, out CflPhase phase)
     {
@@ -165,14 +215,14 @@ public sealed class CflConfigurationMapper
         DateTime effectiveDate,
         CflImportPlan plan)
     {
-        if (signalId.Length > 10)
+        if (signalId.Length != 7)
         {
             plan.SkippedRowCount += rows.Count;
             plan.Issues.Add(new CflImportIssue(
                 CflImportIssueSeverity.Error,
-                "signal-id-too-long",
+                "invalid-signal-id-length",
                 signalId,
-                $"signal_id exceeds the ATSPM 10-character limit and all {rows.Count} rows were skipped."));
+                $"The canonical signal_id must contain exactly seven characters for Kafka matching; all {rows.Count} rows were skipped."));
             return;
         }
 
@@ -195,15 +245,15 @@ public sealed class CflConfigurationMapper
             return;
         }
 
-        var name = names[0];
-        if (name.Length > 100)
+        var (primaryName, secondaryName) = SplitLocationName(names[0]);
+        if (primaryName.Length > 100 || secondaryName.Length > 100)
         {
             plan.SkippedRowCount += rows.Count;
             plan.Issues.Add(new CflImportIssue(
                 CflImportIssueSeverity.Error,
                 "location-name-too-long",
                 signalId,
-                $"Location name exceeds the ATSPM 100-character limit; all {rows.Count} rows were quarantined."));
+                $"A primary or secondary location name exceeds the ATSPM 100-character limit; all {rows.Count} rows were quarantined."));
             return;
         }
 
@@ -231,23 +281,31 @@ public sealed class CflConfigurationMapper
             return;
         }
 
+        AssignDetectionTypes(signalId, preparedRows, plan);
+
         var maintainingAgency = MostCommonText(rows.Select(row => row.MaintainingAgency));
         var note = string.IsNullOrWhiteSpace(maintainingAgency)
             ? ImportNotePrefix
             : $"{ImportNotePrefix}; maintaining agency: {maintainingAgency}";
+        var controllerConfiguration = MapControllerConfiguration(signalId, rows, plan);
+
+        var pedestrianRelationships = BuildPedestrianRelationships(preparedRows);
+        var pedsAre1to1 = pedestrianRelationships.Count > 0 && pedestrianRelationships.All(relationship =>
+            !relationship.OverlapNumber.HasValue &&
+            relationship.PedestrianPhaseNumber == relationship.ConcurrentVehiclePhaseNumber);
 
         var location = new Location
         {
             LocationIdentifier = signalId,
-            PrimaryName = name,
-            SecondaryName = string.Empty,
+            PrimaryName = primaryName,
+            SecondaryName = secondaryName,
             Latitude = coordinates[0].Latitude!.Value,
             Longitude = coordinates[0].Longitude!.Value,
             ChartEnabled = true,
             VersionAction = LocationVersionActions.Initial,
             Note = note,
             Start = effectiveDate,
-            PedsAre1to1 = false,
+            PedsAre1to1 = pedsAre1to1,
             LocationTypeId = 1,
             CreatedBy = "DatabaseInstaller.import-cfl-config"
         };
@@ -255,16 +313,31 @@ public sealed class CflConfigurationMapper
         foreach (var approachGroup in preparedRows
                      .GroupBy(row => new ApproachKey(
                          row.Direction,
-                         row.LanePhase.Number,
-                         row.LanePhase.IsOverlap))
+                         row.ApproachPhase.Number,
+                         row.ApproachPhase.IsOverlap,
+                         row.Movement))
                      .OrderBy(group => group.Key.Direction)
                      .ThenBy(group => group.Key.ProtectedPhaseNumber)
-                     .ThenBy(group => group.Key.IsProtectedOverlap))
+                     .ThenBy(group => group.Key.IsProtectedOverlap)
+                     .ThenBy(group => group.Key.Movement))
         {
             var approach = MapApproach(signalId, approachGroup.Key, approachGroup.ToList(), effectiveDate, plan);
             if (approach.Detectors.Count > 0)
             {
+                ApplyPedestrianValueToVehicleApproach(
+                    signalId,
+                    approach,
+                    pedestrianRelationships,
+                    plan);
                 location.Approaches.Add(approach);
+            }
+        }
+
+        if (!location.PedsAre1to1)
+        {
+            foreach (var pedestrianApproach in MapPedestrianApproaches(pedestrianRelationships))
+            {
+                location.Approaches.Add(pedestrianApproach);
             }
         }
 
@@ -282,8 +355,49 @@ public sealed class CflConfigurationMapper
         plan.Locations.Add(new CflMappedLocation
         {
             Location = location,
-            JurisdictionName = agencies.SingleOrDefault() ?? DefaultJurisdictionName
+            JurisdictionName = agencies.SingleOrDefault() ?? DefaultJurisdictionName,
+            ControllerConfiguration = controllerConfiguration
         });
+    }
+
+    private static CflControllerConfiguration? MapControllerConfiguration(
+        string signalId,
+        IEnumerable<CflAtspmConfigurationRow> rows,
+        CflImportPlan plan)
+    {
+        var manufacturers = DistinctText(rows.Select(row => row.Manufacturer));
+        var models = DistinctText(rows.Select(row => row.Model));
+        var firmwareVersions = DistinctText(rows.Select(row => row.Firmware));
+        var populatedFieldCount = manufacturers.Count + models.Count + firmwareVersions.Count;
+
+        if (populatedFieldCount == 0)
+        {
+            return null;
+        }
+
+        if (manufacturers.Count != 1 || models.Count != 1 || firmwareVersions.Count != 1)
+        {
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                "inconsistent-controller-configuration",
+                signalId,
+                "Controller manufacturer, model, and firmware must each contain one consistent value; the physical controller device was not created.");
+            return null;
+        }
+
+        if (manufacturers[0].Length > 48 || models[0].Length > 48 || firmwareVersions[0].Length > 24)
+        {
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                "controller-configuration-too-long",
+                signalId,
+                "Controller manufacturer/model or firmware exceeds the database limit; the physical controller device was not created.");
+            return null;
+        }
+
+        return new CflControllerConfiguration(manufacturers[0], models[0], firmwareVersions[0]);
     }
 
     private static bool TryPrepareRow(
@@ -338,17 +452,6 @@ public sealed class CflConfigurationMapper
             return false;
         }
 
-        if (lanePhase.Number != detectorPhase.Number)
-        {
-            AddIssueOnce(
-                plan,
-                CflImportIssueSeverity.Error,
-                "phase-mismatch",
-                signalId,
-                "One or more rows where lane_phase and detector_phase disagree were quarantined.");
-            return false;
-        }
-
         if (lanePhase.HasUnsupportedRightSuffix || detectorPhase.HasUnsupportedRightSuffix)
         {
             AddIssueOnce(
@@ -386,19 +489,38 @@ public sealed class CflConfigurationMapper
             }
         }
 
-        CflPhase? pedestrianPhase = null;
-        var pedestrianOverlap = row.PedestrianOverlap?.ToString(CultureInfo.InvariantCulture);
-        var pedestrianValue = !string.IsNullOrWhiteSpace(pedestrianOverlap)
-            ? pedestrianOverlap
-            : row.PedestrianPhase;
-        if (!string.IsNullOrWhiteSpace(pedestrianValue))
+        var detectorUsesSecondaryLanePhase = permissivePhase.HasValue &&
+                                             lanePhase.Number != detectorPhase.Number &&
+                                             permissivePhase.Value.Number == detectorPhase.Number;
+        if (lanePhase.Number != detectorPhase.Number)
         {
-            if (TryParsePhase(pedestrianValue, out var parsedPedestrianPhase))
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                detectorUsesSecondaryLanePhase
+                    ? "detector-uses-secondary-lane-phase"
+                    : "unmatched-detector-phase",
+                signalId,
+                detectorUsesSecondaryLanePhase
+                    ? "A detector_phase matched lane_phase2 instead of lane_phase; the detector was assigned to detector_phase and lane_phase2 was not treated as permissive."
+                    : "A detector_phase matched neither lane_phase nor lane_phase2; the detector was assigned to detector_phase and the row requires manual phase review.");
+        }
+
+        var approachPhase = lanePhase.Number == detectorPhase.Number
+            ? lanePhase
+            : detectorPhase;
+        if (detectorUsesSecondaryLanePhase ||
+            permissivePhase?.Number == approachPhase.Number)
+        {
+            permissivePhase = null;
+        }
+
+        CflPhase? pedestrianPhase = null;
+        if (!string.IsNullOrWhiteSpace(row.PedestrianPhase))
+        {
+            if (TryParsePhase(row.PedestrianPhase, out var parsedPedestrianPhase))
             {
-                pedestrianPhase = parsedPedestrianPhase with
-                {
-                    IsOverlap = row.PedestrianOverlap.HasValue
-                };
+                pedestrianPhase = parsedPedestrianPhase with { IsOverlap = false };
             }
             else
             {
@@ -407,8 +529,40 @@ public sealed class CflConfigurationMapper
                     CflImportIssueSeverity.Warning,
                     "invalid-pedestrian-phase",
                     signalId,
-                    $"Invalid pedestrian phase '{pedestrianValue}' was ignored.");
+                    $"Invalid pedestrian_phase '{row.PedestrianPhase}' was ignored.");
             }
+        }
+
+        CflPhase? pedestrianOverlap = null;
+        if (row.PedestrianOverlap.HasValue)
+        {
+            if (row.PedestrianOverlap.Value > 0)
+            {
+                pedestrianOverlap = new CflPhase(
+                    row.PedestrianOverlap.Value,
+                    IsOverlap: true,
+                    HasUnsupportedRightSuffix: false);
+            }
+            else
+            {
+                AddIssueOnce(
+                    plan,
+                    CflImportIssueSeverity.Warning,
+                    "invalid-pedestrian-overlap",
+                    signalId,
+                    $"Invalid pedestrian_overlap '{row.PedestrianOverlap}' was ignored.");
+            }
+        }
+
+        if (pedestrianOverlap.HasValue && !pedestrianPhase.HasValue)
+        {
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                "pedestrian-overlap-without-phase",
+                signalId,
+                "A pedestrian_overlap without pedestrian_phase could not be assigned and was ignored.");
+            pedestrianOverlap = null;
         }
 
         var movement = MapMovement(row.LaneType);
@@ -438,12 +592,103 @@ public sealed class CflConfigurationMapper
             direction,
             lanePhase,
             detectorPhase,
+            approachPhase,
             permissivePhase,
             pedestrianPhase,
+            pedestrianOverlap,
             movement,
             hardware);
         return true;
     }
+
+    private static void AssignDetectionTypes(
+        string signalId,
+        IReadOnlyCollection<PreparedRow> rows,
+        CflImportPlan plan)
+    {
+        foreach (var row in rows)
+        {
+            switch (row.Source.DistanceToStopBar)
+            {
+                case 0:
+                    row.DetectionTypes.Add(DetectionTypes.SBP);
+                    break;
+                case > 0:
+                    row.DetectionTypes.Add(DetectionTypes.AP);
+                    break;
+                case < 0:
+                    row.DetectionTypes.Add(DetectionTypes.B);
+                    AddIssueOnce(
+                        plan,
+                        CflImportIssueSeverity.Warning,
+                        "invalid-detector-distance",
+                        signalId,
+                        "A negative distance to the stop bar could not be classified; Basic detection was assigned.");
+                    break;
+                case null:
+                    row.DetectionTypes.Add(DetectionTypes.B);
+                    AddIssueOnce(
+                        plan,
+                        CflImportIssueSeverity.Warning,
+                        "missing-detector-distance",
+                        signalId,
+                        "A detector without a distance to the stop bar could not be classified; Basic detection was assigned.");
+                    break;
+            }
+        }
+
+        var advanceCandidates = rows
+            .Where(row => row.Source.DistanceToStopBar > 0)
+            .ToList();
+
+        if (advanceCandidates.Any(row => !row.Source.LaneNumber.HasValue))
+        {
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                "missing-lane-for-advance-count",
+                signalId,
+                "A positive-distance detector did not have a lane number, so Advance Count was not assigned to it.");
+        }
+
+        foreach (var lane in advanceCandidates
+                     .Where(row => row.Source.LaneNumber.HasValue)
+                     .GroupBy(row => new AdvanceLaneKey(
+                         row.Direction,
+                         row.Movement,
+                         row.Source.LaneNumber!.Value)))
+        {
+            var furthestDistance = lane.Max(row => row.Source.DistanceToStopBar!.Value);
+            var furthestChannels = lane
+                .Where(row => row.Source.DistanceToStopBar == furthestDistance)
+                .Select(row => row.Source.DetectorChannel!.Value)
+                .Distinct()
+                .OrderBy(channel => channel)
+                .ToList();
+
+            if (furthestChannels.Count != 1)
+            {
+                AddIssueOnce(
+                    plan,
+                    CflImportIssueSeverity.Warning,
+                    "ambiguous-advance-count",
+                    signalId,
+                    "Multiple detectors were tied for the furthest positive distance in a lane, so Advance Count was not assigned for that lane.");
+                continue;
+            }
+
+            var furthestChannel = furthestChannels[0];
+            foreach (var row in lane.Where(row =>
+                         row.Source.DistanceToStopBar == furthestDistance &&
+                         row.Source.DetectorChannel == furthestChannel))
+            {
+                row.DetectionTypes.Add(DetectionTypes.AC);
+            }
+        }
+    }
+
+    internal static bool IsImporterManagedDetectionType(DetectionTypes detectionType) =>
+        detectionType is DetectionTypes.B or DetectionTypes.AC or DetectionTypes.SBP or DetectionTypes.AP;
 
     private static Approach MapApproach(
         string signalId,
@@ -474,36 +719,29 @@ public sealed class CflConfigurationMapper
             row => row.Source.ApproachSpeedLimit?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
             "approach-speed-conflict",
             "Approach rows disagree on approach_speedlimit; a deterministic value was selected.");
-        WarnIfApproachValuesConflict(
+        WarnIfApproachPhaseValuesConflict(
             signalId,
             rows,
             plan,
-            row => PhaseKey(row.PermissivePhase),
+            row => row.PermissivePhase,
             "permissive-phase-conflict",
             "Approach rows disagree on lane_phase2; a deterministic value was selected.");
-        WarnIfApproachValuesConflict(
-            signalId,
-            rows,
-            plan,
-            row => PhaseKey(row.PedestrianPhase),
-            "pedestrian-phase-conflict",
-            "Approach rows disagree on pedestrian phase; a deterministic value was selected.");
-
-        var descriptionBase = string.IsNullOrWhiteSpace(representative.Source.ApproachName)
-            ? representative.Source.ApproachDirection?.Trim() ?? key.Direction.ToString()
-            : representative.Source.ApproachName.Trim();
-        var phaseLabel = key.IsProtectedOverlap ? $"O{key.ProtectedPhaseNumber}" : key.ProtectedPhaseNumber.ToString(CultureInfo.InvariantCulture);
+        var permissivePhase = SelectApproachPhase(rows.Select(row => row.PermissivePhase));
+        var phaseLabel = FormatPhase(key.ProtectedPhaseNumber, key.IsProtectedOverlap);
+        var permissiveLabel = permissivePhase.HasValue
+            ? $"({FormatPhase(permissivePhase.Value.Number, permissivePhase.Value.IsOverlap)})"
+            : string.Empty;
 
         var approach = new Approach
         {
-            Description = $"{descriptionBase} {key.Direction} phase {phaseLabel}",
+            Description = $"{key.Direction}{key.Movement} Ph{phaseLabel}{permissiveLabel}",
             Mph = representative.Source.ApproachSpeedLimit,
             ProtectedPhaseNumber = key.ProtectedPhaseNumber,
             IsProtectedPhaseOverlap = key.IsProtectedOverlap,
-            PermissivePhaseNumber = representative.PermissivePhase?.Number,
-            IsPermissivePhaseOverlap = representative.PermissivePhase?.IsOverlap ?? false,
-            PedestrianPhaseNumber = representative.PedestrianPhase?.Number,
-            IsPedestrianPhaseOverlap = representative.PedestrianPhase?.IsOverlap ?? false,
+            PermissivePhaseNumber = permissivePhase?.Number,
+            IsPermissivePhaseOverlap = permissivePhase?.IsOverlap ?? false,
+            PedestrianPhaseNumber = null,
+            IsPedestrianPhaseOverlap = false,
             PedestrianDetectors = null,
             TransitSignalPriorityNumber = null,
             DirectionTypeId = key.Direction,
@@ -531,8 +769,8 @@ public sealed class CflConfigurationMapper
             }
 
             var detectorRow = detectorRows[0];
-            var detectorIdentifier = BuildDetectorIdentifier(signalId, key, detectorGroup.Key);
-            approach.Detectors.Add(new Detector
+            var detectorIdentifier = BuildDetectorIdentifier(signalId, detectorGroup.Key.DetectorChannel);
+            var detector = new Detector
             {
                 DectectorIdentifier = detectorIdentifier,
                 DetectorChannel = detectorGroup.Key.DetectorChannel,
@@ -548,21 +786,162 @@ public sealed class CflConfigurationMapper
                 MovementDelay = null,
                 LatencyCorrection = 0,
                 CreatedBy = "DatabaseInstaller.import-cfl-config"
-            });
+            };
+            foreach (var detectionType in detectorRows
+                         .SelectMany(row => row.DetectionTypes)
+                         .Distinct()
+                         .OrderBy(detectionType => detectionType))
+            {
+                detector.DetectionTypes.Add(new DetectionType { Id = detectionType });
+            }
+
+            approach.Detectors.Add(detector);
         }
 
         return approach;
     }
 
-    private static string BuildDetectorIdentifier(string signalId, ApproachKey approach, DetectorKey detector)
+    private static void ApplyPedestrianValueToVehicleApproach(
+        string signalId,
+        Approach approach,
+        IEnumerable<PedestrianRelationship> relationships,
+        CflImportPlan plan)
     {
-        var phase = approach.IsProtectedOverlap
-            ? $"O{approach.ProtectedPhaseNumber}"
-            : approach.ProtectedPhaseNumber.ToString(CultureInfo.InvariantCulture);
-        var lane = detector.LaneNumber?.ToString(CultureInfo.InvariantCulture) ?? "NA";
-        var distance = detector.DistanceToStopBar?.ToString(CultureInfo.InvariantCulture) ?? "NA";
-        var identifier = $"{signalId}:{approach.Direction}:{phase}:C{detector.DetectorChannel}:L{lane}:D{distance}:{detector.Movement}";
-        return identifier.Length <= 50 ? identifier : identifier[..50];
+        var pedestrianValues = relationships
+            .Where(relationship =>
+                relationship.Direction == approach.DirectionTypeId &&
+                relationship.ConcurrentVehiclePhaseNumber == approach.ProtectedPhaseNumber &&
+                relationship.IsConcurrentVehiclePhaseOverlap == approach.IsProtectedPhaseOverlap)
+            .Select(relationship => new
+            {
+                Number = relationship.OverlapNumber ?? relationship.PedestrianPhaseNumber,
+                IsOverlap = relationship.OverlapNumber.HasValue
+            })
+            .Distinct()
+            .ToList();
+
+        if (pedestrianValues.Count == 1)
+        {
+            approach.PedestrianPhaseNumber = pedestrianValues[0].Number;
+            approach.IsPedestrianPhaseOverlap = pedestrianValues[0].IsOverlap;
+            return;
+        }
+
+        if (pedestrianValues.Count > 1)
+        {
+            AddIssueOnce(
+                plan,
+                CflImportIssueSeverity.Warning,
+                "multiple-pedestrian-values-for-vehicle-phase",
+                signalId,
+                $"Vehicle phase {approach.ProtectedPhaseNumber} has multiple pedestrian phase or overlap values; they were retained on separate detectorless pedestrian approaches and the vehicle approach pedestrian value was left empty.");
+        }
+    }
+
+    private static List<PedestrianRelationship> BuildPedestrianRelationships(
+        IEnumerable<PreparedRow> rows)
+    {
+        var relationships = new List<PedestrianRelationship>();
+        foreach (var group in rows
+            .Where(row => row.PedestrianPhase.HasValue)
+            .GroupBy(row => new
+            {
+                row.Direction,
+                PedestrianPhaseNumber = row.PedestrianPhase!.Value.Number,
+                OverlapNumber = row.PedestrianOverlap?.Number
+            }))
+        {
+            var lanePhases = group
+                .Select(row => new
+                {
+                    row.LanePhase.Number,
+                    row.LanePhase.IsOverlap
+                })
+                .Distinct()
+                .ToList();
+            var matchingPedestrianPhase = lanePhases
+                .Where(phase => phase.Number == group.Key.PedestrianPhaseNumber)
+                .ToList();
+            var concurrentPhases = matchingPedestrianPhase.Count > 0
+                ? matchingPedestrianPhase
+                : lanePhases;
+
+            foreach (var concurrentPhase in concurrentPhases)
+            {
+                var representative = group
+                    .Where(row =>
+                        row.LanePhase.Number == concurrentPhase.Number &&
+                        row.LanePhase.IsOverlap == concurrentPhase.IsOverlap)
+                    .OrderBy(row => row.Source.DetectorChannel)
+                    .ThenBy(row => row.Source.LaneNumber)
+                    .First();
+
+                relationships.Add(new PedestrianRelationship(
+                    group.Key.Direction,
+                    concurrentPhase.Number,
+                    concurrentPhase.IsOverlap,
+                    group.Key.PedestrianPhaseNumber,
+                    group.Key.OverlapNumber,
+                    representative.Source.ApproachSpeedLimit));
+            }
+        }
+
+        return relationships
+            .Distinct()
+            .OrderBy(relationship => relationship.Direction)
+            .ThenBy(relationship => relationship.ConcurrentVehiclePhaseNumber)
+            .ThenBy(relationship => relationship.PedestrianPhaseNumber)
+            .ThenBy(relationship => relationship.OverlapNumber)
+            .ToList();
+    }
+
+    private static IEnumerable<Approach> MapPedestrianApproaches(
+        IEnumerable<PedestrianRelationship> relationships)
+    {
+        return relationships.Select(relationship =>
+            {
+                var overlapLabel = relationship.OverlapNumber.HasValue
+                    ? $"(O{relationship.OverlapNumber.Value})"
+                    : string.Empty;
+
+                return new Approach
+                {
+                    Description = $"{relationship.Direction} PED ONLY Ph{relationship.PedestrianPhaseNumber}{overlapLabel} with Ph{FormatPhase(relationship.ConcurrentVehiclePhaseNumber, relationship.IsConcurrentVehiclePhaseOverlap)}",
+                    Mph = relationship.Mph,
+                    ProtectedPhaseNumber = relationship.PedestrianPhaseNumber,
+                    IsProtectedPhaseOverlap = false,
+                    PermissivePhaseNumber = null,
+                    IsPermissivePhaseOverlap = false,
+                    PedestrianPhaseNumber = relationship.OverlapNumber ?? relationship.PedestrianPhaseNumber,
+                    IsPedestrianPhaseOverlap = relationship.OverlapNumber.HasValue,
+                    PedestrianDetectors = null,
+                    TransitSignalPriorityNumber = null,
+                    DirectionTypeId = relationship.Direction,
+                    CreatedBy = "DatabaseInstaller.import-cfl-config"
+                };
+            });
+    }
+
+    private static string BuildDetectorIdentifier(string signalId, int detectorChannel) =>
+        $"{signalId}{detectorChannel:D3}";
+
+    private static (string PrimaryName, string SecondaryName) SplitLocationName(string name)
+    {
+        var trimmedName = name.Trim();
+        var separator = Regex.Match(
+            trimmedName,
+            @"\s*[&@]\s*|\s+\bat\b\s+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!separator.Success)
+        {
+            return (trimmedName, string.Empty);
+        }
+
+        var primaryName = trimmedName[..separator.Index].Trim();
+        var secondaryName = trimmedName[(separator.Index + separator.Length)..].Trim();
+        return primaryName.Length > 0 && secondaryName.Length > 0
+            ? (primaryName, secondaryName)
+            : (trimmedName, string.Empty);
     }
 
     private static bool TryMapDirection(string? value, out DirectionTypes direction)
@@ -599,6 +978,10 @@ public sealed class CflConfigurationMapper
     {
         "INDUCTIVE LOOP" => DetectionHardwareTypes.InductiveLoops,
         "VIDEO" => DetectionHardwareTypes.Video,
+        "RADAR" => DetectionHardwareTypes.Radar,
+        "MVDS" => DetectionHardwareTypes.MVDS,
+        "MAGNOTOMETER" => DetectionHardwareTypes.Magnetometer,
+        "MAGNETOMETER" => DetectionHardwareTypes.Magnetometer,
         _ => DetectionHardwareTypes.NA
     };
 
@@ -636,6 +1019,53 @@ public sealed class CflConfigurationMapper
     private static string PhaseKey(CflPhase? phase) => phase.HasValue
         ? $"{phase.Value.Number}:{phase.Value.IsOverlap}"
         : string.Empty;
+
+    private static string FormatPhase(int number, bool isOverlap) =>
+        isOverlap
+            ? $"O{number}"
+            : number.ToString(CultureInfo.InvariantCulture);
+
+    private static CflPhase? SelectApproachPhase(
+        IEnumerable<CflPhase?> phases,
+        bool preferOverlap = false)
+    {
+        var candidates = phases
+            .Where(phase => phase.HasValue)
+            .Select(phase => phase!.Value)
+            .ToList();
+        if (preferOverlap && candidates.Any(phase => phase.IsOverlap))
+        {
+            candidates = candidates.Where(phase => phase.IsOverlap).ToList();
+        }
+
+        return candidates
+            .GroupBy(phase => new { phase.Number, phase.IsOverlap })
+            .OrderByDescending(group => group.Count())
+            .ThenBy(group => group.Key.Number)
+            .ThenBy(group => group.Key.IsOverlap)
+            .Select(group => (CflPhase?)group.First())
+            .FirstOrDefault();
+    }
+
+    private static void WarnIfApproachPhaseValuesConflict(
+        string signalId,
+        IEnumerable<PreparedRow> rows,
+        CflImportPlan plan,
+        Func<PreparedRow, CflPhase?> selector,
+        string code,
+        string message)
+    {
+        if (rows
+            .Select(selector)
+            .Where(phase => phase.HasValue)
+            .Select(PhaseKey)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Skip(1)
+            .Any())
+        {
+            AddIssueOnce(plan, CflImportIssueSeverity.Warning, code, signalId, message);
+        }
+    }
 
     private static void AddIssueOnce(
         CflImportPlan plan,
@@ -710,7 +1140,12 @@ public sealed class CflConfigurationMapper
                             detector.LaneNumber,
                             movement,
                             detector.LaneType,
-                            hardware);
+                            hardware,
+                            string.Join(',', detector.DetectionTypes
+                                .Select(detectionType => detectionType.Id)
+                                .Where(IsImporterManagedDetectionType)
+                                .Distinct()
+                                .OrderBy(detectionType => detectionType)));
                     })
                     .OrderBy(value => value, StringComparer.Ordinal);
                 return $"{approachValues}[{string.Join(',', detectors)}]";
@@ -723,13 +1158,27 @@ public sealed class CflConfigurationMapper
     private readonly record struct ApproachKey(
         DirectionTypes Direction,
         int ProtectedPhaseNumber,
-        bool IsProtectedOverlap);
+        bool IsProtectedOverlap,
+        MovementTypes Movement);
 
     private readonly record struct DetectorKey(
         int DetectorChannel,
         int? LaneNumber,
         int? DistanceToStopBar,
         MovementTypes Movement);
+
+    private readonly record struct AdvanceLaneKey(
+        DirectionTypes Direction,
+        MovementTypes Movement,
+        int LaneNumber);
+
+    private readonly record struct PedestrianRelationship(
+        DirectionTypes Direction,
+        int ConcurrentVehiclePhaseNumber,
+        bool IsConcurrentVehiclePhaseOverlap,
+        int PedestrianPhaseNumber,
+        int? OverlapNumber,
+        int? Mph);
 
     private readonly record struct DetectorComparisonDefaults(
         bool IgnoreMovement,
@@ -740,8 +1189,13 @@ public sealed class CflConfigurationMapper
         DirectionTypes Direction,
         CflPhase LanePhase,
         CflPhase DetectorPhase,
+        CflPhase ApproachPhase,
         CflPhase? PermissivePhase,
         CflPhase? PedestrianPhase,
+        CflPhase? PedestrianOverlap,
         MovementTypes Movement,
-        DetectionHardwareTypes Hardware);
+        DetectionHardwareTypes Hardware)
+    {
+        public HashSet<DetectionTypes> DetectionTypes { get; } = new();
+    }
 }

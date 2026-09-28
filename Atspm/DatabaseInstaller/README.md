@@ -31,6 +31,7 @@ Command-line arguments override values from `appsettings.json` and user secrets.
 | `setup-test` | Seed test data using `devices.json` |
 | `copy-sql` | Copy event logs from SQL Server into PostgreSQL |
 | `import-cfl-config` | Import CFL Smart Roads' flattened ATSPM location feed |
+| `export-cfl-config` | Export existing ATSPM locations in the CFL feed format |
 
 ## `update`
 
@@ -99,13 +100,15 @@ dotnet run --project DatabaseInstaller -- transfer-config \
 
 Imports the flattened location, approach, and detector configuration exposed by CFL Smart Roads.
 The importer groups rows into ATSPM locations, phase approaches, and detectors; removes exact duplicates;
-and quarantines rows with missing detector channels or conflicting phase assignments.
+quarantines rows with missing detector channels or invalid required phase values; and emits review warnings
+for phase relationships that the ATSPM approach model cannot represent without interpretation.
 
 ### Options
 
 - `--url` defaults to `https://icmstat.cflsmartroads.com/api/atspm-configuration`
-- `--mode` accepts `insert-only` (the default) or `version`
-- `--effective-date` sets the start of imported location versions; the current UTC time is used by default
+- `--file` reads a local JSON array instead of downloading `--url`
+- `--mode` accepts `insert-only` (the default), `version`, or `update`
+- `--effective-date` sets the start of inserted locations and imported location versions; the current UTC time is used by default. Existing start dates are preserved in `update` mode.
 - `--agency` limits the import to an exact, case-insensitive `operating_agency` match
 - `--dry-run` downloads, validates, and compares without writing
 - `--strict` aborts without writing when the feed contains any validation errors
@@ -114,14 +117,25 @@ and quarantines rows with missing detector channels or conflicting phase assignm
 
 - `insert-only` never modifies a location identifier that already exists.
 - `version` skips unchanged locations and creates a new ATSPM version when mapped configuration changed.
-- Existing devices are moved to a newly created location version.
-- A shared device configuration named `Kafka` is created when it does not exist. Its protocol is `Unknown` so ATSPM's polling downloader does not try to connect to Kafka-backed devices.
+- `update` skips unchanged locations and updates the latest active location in place when mapped configuration changed. It preserves the location's ID, start date, version action, devices, and matching approach/detector IDs. Approaches and detectors no longer present in the feed are removed from that location.
+- In `version` mode, existing devices are moved to the newly created location version. In `update` mode, they remain attached to the existing location ID.
+- A shared device configuration named `Kafka` is created when it does not exist and uses the `Kafka` transport protocol.
+- `TransportProtocols` is stored by name. Deploy or rebuild Config API and every other configuration-database reader with the `Kafka` enum member before running the importer for the first time; older binaries cannot deserialize rows whose protocol is `Kafka`.
 - One active, logging-enabled `SignalController` device is created per canonical signal with identifier `KAFKA-{LocationIdentifier}` and IP address `0.0.0.0`.
 - Existing Kafka device identifiers are reused and moved to the latest location version without overwriting their settings.
-- Existing detector detection types and tuning fields are preserved when their generated detector identifiers match.
+- Existing detector tuning fields and manually assigned roles outside Basic, Advance Count, Stop Bar Presence, and Advance Presence are preserved when their generated detector identifiers or unique detector channels match. The importer recalculates its managed roles from the feed, including removing a previously imported Advance Count assignment.
 - Missing signals in the source feed are never deleted or disabled.
-- Every new detector receives the Basic detection type. Other detection types must be configured separately because the source feed does not identify ATSPM metric roles reliably.
-- Controller manufacturer, model, and firmware are read by the feed adapter but are not applied to the Kafka logging devices.
+- Detectors at zero feet receive Stop Bar Presence, and all positive-distance detectors receive Advance Presence. Within each direction, movement, and numbered lane, only the uniquely furthest positive-distance detector also receives Advance Count. A tie is left without Advance Count and produces a validation warning to prevent double counting.
+- A positive-distance detector without a lane number receives Advance Presence but not Advance Count and produces a validation warning. A missing or negative stop-bar distance receives Basic detection and a validation warning. Lane-by-lane Count, speed, and other count roles are not inferred.
+- The source `detector_type` is hardware, not an ATSPM metric role. `Inductive Loop`, `Video`, `Radar`, `MVDS`, and the feed's `Magnotometer` spelling are retained as detector hardware classifications. `Magnotometer` is normalized to `Magnetometer`. Hardware classifications do not alter the distance-based role assignment.
+- Controller manufacturer and model create or reuse a product, firmware creates or reuses a device configuration, and each location receives a separate active physical-controller device with logging disabled.
+- Primary and secondary location names are split on `&`, `@`, or the standalone word `at` (case-insensitive).
+- Approach rows are separated by direction, protected phase, and movement so movements with different permissive phases are not combined. Descriptions include protected and permissive phases, for example `NWL Ph5(2)` or `NWL Ph5(O1)`. Populated approach-level phase values take precedence over blank values on other detector rows.
+- `detector_phase` controls the phase approach that owns a detector. When it differs from `lane_phase` but matches `lane_phase2`, the importer uses `detector_phase`, does not treat `lane_phase2` as permissive, and emits `detector-uses-secondary-lane-phase`. When it matches neither lane phase, the detector is still assigned to `detector_phase` and `unmatched-detector-phase` flags the signal for manual review. This covers split-phase rows such as D5I-4030 without guessing that a supplemental signal head changes detector ownership.
+- Pedestrian relationships use the existing approach schema. A non-1-to-1 pedestrian phase becomes a detectorless approach whose protected phase is the actual pedestrian phase; the existing `PedestrianPhaseNumber` stores the overlap value when `IsPedestrianPhaseOverlap` is true. Its description is explicitly marked `PED ONLY` and retains the concurrent vehicle phase so it can be identified during manual cleanup. For SEM-2120, detector-bearing phase 4 and detectorless phase 8 both store pedestrian overlap 5, while only phase 4 owns the vehicle detectors. Existing application behavior may treat the detectorless row as a vehicle approach until that cleanup is completed.
+- Repeated pedestrian relationships are normalized. SEM-2460 produces vehicle approaches 4 and 13 plus detectorless phase 12/overlap 9 and phase 16/overlap 5 approaches concurrent with phase 4; repeated right-turn rows do not duplicate detector channel 17 or the pedestrian approaches. Because phase 4 has two different pedestrian overlaps but the existing model has one pedestrian value per approach, its pedestrian value is left empty and `multiple-pedestrian-values-for-vehicle-phase` flags the limitation instead of choosing one overlap.
+- `PedsAre1to1` is enabled only when every normalized pedestrian phase matches its concurrent vehicle phase and none uses a pedestrian overlap. `PedestrianDetectors` remains empty because the feed does not provide pedestrian detector-channel assignments; detector channels are never inferred from vehicle, pedestrian, or overlap phase numbers.
+- The feed does not provide enough information to universally determine whether every `lane_phase2` value describes a permissive movement or split phasing, or how suffixed values such as `4R` relate to a different `detector_phase`. These cases are imported using the detector-ownership rule above and produce review warnings rather than silent phase substitution.
 
 ### Examples
 
@@ -129,6 +143,14 @@ Preview an import:
 
 ```bash
 dotnet run --project DatabaseInstaller -- import-cfl-config --dry-run
+```
+
+Preview a previously exported local file:
+
+```bash
+dotnet run --project DatabaseInstaller -- import-cfl-config \
+  --file "cfl-atspm-configuration.json" \
+  --dry-run
 ```
 
 Insert new Seminole County locations only:
@@ -144,6 +166,35 @@ Create new versions for changed locations:
 dotnet run --project DatabaseInstaller -- import-cfl-config \
   --mode version \
   --effective-date "2026-08-12T00:00:00Z"
+```
+
+Update changed locations in place without creating new versions:
+
+```bash
+dotnet run --project DatabaseInstaller -- import-cfl-config \
+  --mode update
+```
+
+## `export-cfl-config`
+
+Exports the latest non-deleted version of every existing ATSPM location as the same flattened JSON array consumed by `import-cfl-config`. Each detector becomes one feed row. Locations without detectors are reported and omitted because the CFL format cannot represent them as importable locations.
+
+The export reconstructs fields stored by ATSPM, including location names, jurisdiction, coordinates, approach direction and phases, detector channel/lane/movement/hardware, and physical-controller product/firmware metadata when available. CFL-only fields that ATSPM does not retain are emitted as `null`.
+
+### Options
+
+- `--output` sets the destination path and defaults to `cfl-atspm-configuration.json`
+- `--agency` limits the export to an exact, case-insensitive jurisdiction-name match
+
+### Example
+
+```bash
+dotnet run --project DatabaseInstaller -- export-cfl-config \
+  --output "cfl-atspm-configuration.json"
+
+dotnet run --project DatabaseInstaller -- import-cfl-config \
+  --file "cfl-atspm-configuration.json" \
+  --dry-run
 ```
 
 ## `transfer`

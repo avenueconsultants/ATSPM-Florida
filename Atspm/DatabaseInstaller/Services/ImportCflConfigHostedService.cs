@@ -33,6 +33,7 @@ public sealed record CflImportExecutionResult(
     int ValidLocationCount,
     int InsertCount,
     int VersionCount,
+    int UpdateCount,
     int UnchangedCount,
     bool DryRun);
 
@@ -42,6 +43,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
     private const string DefaultRegionName = "Default Region";
     private const string KafkaConfigurationName = "Kafka";
     private const string KafkaDevicePrefix = "KAFKA-";
+    private const string ImportCreatedBy = "DatabaseInstaller.import-cfl-config";
     private const int MaximumLoggedIssues = 200;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -68,7 +70,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        var rows = await DownloadRowsAsync(cancellationToken);
+        var rows = await LoadRowsAsync(cancellationToken);
         await ImportRowsAsync(rows, cancellationToken);
     }
 
@@ -108,22 +110,25 @@ public sealed class ImportCflConfigHostedService : IHostedService
         if (plan.Locations.Count == 0)
         {
             _logger.LogWarning("No valid CFL locations were available to import.");
-            return new CflImportExecutionResult(0, 0, 0, 0, _configuration.DryRun);
+            return new CflImportExecutionResult(0, 0, 0, 0, 0, _configuration.DryRun);
         }
 
         var pending = await BuildPendingWritesAsync(plan.Locations, mode, effectiveDate, cancellationToken);
-        var insertCount = pending.Count(item => item.ExistingLocation is null);
-        var versionCount = pending.Count - insertCount;
+        var insertCount = pending.Count(item => item.Kind == LocationWriteKind.Insert);
+        var versionCount = pending.Count(item => item.Kind == LocationWriteKind.Version);
+        var updateCount = pending.Count(item => item.Kind == LocationWriteKind.Update);
         var unchangedCount = plan.Locations.Count - pending.Count;
-        var kafkaPreflight = await GetKafkaPreflightAsync(plan.Locations, cancellationToken);
+        var devicePreflight = await GetDevicePreflightAsync(plan.Locations, cancellationToken);
 
         _logger.LogInformation(
-            "CFL import preflight: {InsertCount} new locations, {VersionCount} new versions, {UnchangedCount} existing or unchanged locations, {DeviceCount} new Kafka devices, Kafka configuration creation required: {CreateKafkaConfiguration}.",
+            "CFL import preflight: {InsertCount} new locations, {VersionCount} new versions, {UpdateCount} in-place updates, {UnchangedCount} existing or unchanged locations, {DeviceCount} new Kafka devices, Kafka configuration creation required: {CreateKafkaConfiguration}, physical controller synchronization required: {SynchronizeControllers}.",
             insertCount,
             versionCount,
+            updateCount,
             unchangedCount,
-            kafkaPreflight.MissingDeviceCount,
-            !kafkaPreflight.ConfigurationExists);
+            devicePreflight.MissingKafkaDeviceCount,
+            !devicePreflight.KafkaConfigurationExists,
+            devicePreflight.ControllerSynchronizationRequired);
 
         if (_configuration.DryRun)
         {
@@ -132,38 +137,67 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 plan.Locations.Count,
                 insertCount,
                 versionCount,
+                updateCount,
                 unchangedCount,
                 true);
         }
 
         if (pending.Count == 0 &&
-            kafkaPreflight.MissingDeviceCount == 0 &&
-            kafkaPreflight.ConfigurationExists)
+            devicePreflight.MissingKafkaDeviceCount == 0 &&
+            devicePreflight.KafkaConfigurationExists &&
+            !devicePreflight.ControllerSynchronizationRequired)
         {
             _logger.LogInformation("The target database is already up to date for the selected import mode.");
             return new CflImportExecutionResult(
                 plan.Locations.Count,
                 insertCount,
                 versionCount,
+                updateCount,
                 unchangedCount,
                 false);
         }
 
         await WritePendingLocationsAsync(pending, plan.Locations, cancellationToken);
         _logger.LogInformation(
-            "CFL configuration import completed: added {InsertCount} locations and {VersionCount} location versions.",
+            "CFL configuration import completed: added {InsertCount} locations, created {VersionCount} location versions, and updated {UpdateCount} locations in place.",
             insertCount,
-            versionCount);
+            versionCount,
+            updateCount);
 
         return new CflImportExecutionResult(
             plan.Locations.Count,
             insertCount,
             versionCount,
+            updateCount,
             unchangedCount,
             false);
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    private async Task<List<CflAtspmConfigurationRow>> LoadRowsAsync(CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_configuration.File))
+        {
+            return await DownloadRowsAsync(cancellationToken);
+        }
+
+        var filePath = Path.GetFullPath(_configuration.File);
+        if (!File.Exists(filePath))
+        {
+            throw new FileNotFoundException("The CFL configuration JSON file was not found.", filePath);
+        }
+
+        _logger.LogInformation("Reading CFL configuration from {FilePath}.", filePath);
+        await using var stream = new FileStream(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 65536,
+            useAsync: true);
+        return await DeserializeRowsAsync(stream, filePath, cancellationToken);
+    }
 
     private async Task<List<CflAtspmConfigurationRow>> DownloadRowsAsync(CancellationToken cancellationToken)
     {
@@ -194,6 +228,14 @@ public sealed class ImportCflConfigHostedService : IHostedService
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return await DeserializeRowsAsync(stream, endpoint.ToString(), cancellationToken);
+    }
+
+    private async Task<List<CflAtspmConfigurationRow>> DeserializeRowsAsync(
+        Stream stream,
+        string source,
+        CancellationToken cancellationToken)
+    {
         var rows = await JsonSerializer.DeserializeAsync<List<CflAtspmConfigurationRow>>(
             stream,
             JsonOptions,
@@ -204,7 +246,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
             throw new InvalidOperationException("The CFL configuration response was not a JSON array.");
         }
 
-        _logger.LogInformation("Downloaded {Count} CFL configuration rows.", rows.Count);
+        _logger.LogInformation("Loaded {Count} CFL configuration rows from {Source}.", rows.Count, source);
         return rows;
     }
 
@@ -261,6 +303,8 @@ public sealed class ImportCflConfigHostedService : IHostedService
         var existingVersions = await _configContext.Locations
             .Where(location => requestedIdentifiers.Contains(location.LocationIdentifier.ToUpper()))
             .Include(location => location.Jurisdiction)
+            .Include(location => location.Region)
+            .Include(location => location.Areas)
             .Include(location => location.Approaches)
                 .ThenInclude(approach => approach.Detectors)
                     .ThenInclude(detector => detector.DetectionTypes)
@@ -279,7 +323,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
                     out var versions) ||
                 versions.Count == 0)
             {
-                pending.Add(new PendingLocationWrite(mappedLocation, null));
+                pending.Add(new PendingLocationWrite(mappedLocation, null, LocationWriteKind.Insert));
                 continue;
             }
 
@@ -296,12 +340,19 @@ public sealed class ImportCflConfigHostedService : IHostedService
 
             if (latest is null)
             {
-                pending.Add(new PendingLocationWrite(mappedLocation, null));
+                pending.Add(new PendingLocationWrite(mappedLocation, null, LocationWriteKind.Insert));
                 continue;
             }
 
             if (CflConfigurationMapper.AreEquivalent(mappedLocation, latest))
             {
+                continue;
+            }
+
+            PreserveDetectorConfiguration(mappedLocation.Location, latest);
+            if (mode == ImportMode.Update)
+            {
+                pending.Add(new PendingLocationWrite(mappedLocation, latest, LocationWriteKind.Update));
                 continue;
             }
 
@@ -316,8 +367,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
                     mappedLocation.Location.Start);
             }
 
-            PreserveDetectorConfiguration(mappedLocation.Location, latest);
-            pending.Add(new PendingLocationWrite(mappedLocation, latest));
+            pending.Add(new PendingLocationWrite(mappedLocation, latest, LocationWriteKind.Version));
         }
 
         return pending;
@@ -340,7 +390,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
             {
                 Description = KafkaConfigurationName,
                 Notes = "Shared configuration for Kafka-backed event logging.",
-                Protocol = TransportProtocols.Unknown,
+                Protocol = TransportProtocols.Kafka,
                 Port = 0,
                 Path = null,
                 Query = [],
@@ -355,6 +405,14 @@ public sealed class ImportCflConfigHostedService : IHostedService
             };
             _configContext.DeviceConfigurations.Add(kafkaConfiguration);
         }
+        else
+        {
+            kafkaConfiguration.Protocol = TransportProtocols.Kafka;
+        }
+
+        var controllerConfigurations = await EnsureControllerConfigurationsAsync(
+            mappedLocations,
+            cancellationToken);
 
         var defaultArea = await _configContext.Areas
             .FirstOrDefaultAsync(area => area.Name == DefaultAreaName, cancellationToken);
@@ -398,15 +456,27 @@ public sealed class ImportCflConfigHostedService : IHostedService
 
         var detectionTypes = await _configContext.DetectionTypes.ToListAsync(cancellationToken);
         var detectionTypesById = detectionTypes.ToDictionary(type => type.Id);
-        if (!detectionTypesById.ContainsKey(DetectionTypes.B))
+        var requiredDetectionTypes = pending
+            .SelectMany(item => item.MappedLocation.Location.Approaches)
+            .SelectMany(approach => approach.Detectors)
+            .SelectMany(detector => detector.DetectionTypes)
+            .Select(detectionType => detectionType.Id)
+            .Append(DetectionTypes.B)
+            .Distinct()
+            .OrderBy(detectionType => detectionType)
+            .ToList();
+        var missingDetectionTypes = requiredDetectionTypes
+            .Where(detectionType => !detectionTypesById.ContainsKey(detectionType))
+            .ToList();
+        if (missingDetectionTypes.Count > 0)
         {
             throw new InvalidOperationException(
-                "The Basic detector detection type is missing. Run the DatabaseInstaller update command before importing CFL configuration.");
+                $"Required detector detection types are missing ({string.Join(", ", missingDetectionTypes)}). Run the DatabaseInstaller update command before importing CFL configuration.");
         }
 
         var devicesToMove = new List<Device>();
         var existingLocationIds = pending
-            .Where(item => item.ExistingLocation is not null)
+            .Where(item => item.Kind == LocationWriteKind.Version)
             .Select(item => item.ExistingLocation!.Id)
             .ToList();
         if (existingLocationIds.Count > 0)
@@ -448,12 +518,19 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 }
             }
 
-            _configContext.Locations.Add(location);
+            if (item.Kind == LocationWriteKind.Update)
+            {
+                ApplyLocationUpdate(item.ExistingLocation!, location);
+            }
+            else
+            {
+                _configContext.Locations.Add(location);
+            }
         }
 
         await _configContext.SaveChangesAsync(cancellationToken);
 
-        foreach (var item in pending.Where(item => item.ExistingLocation is not null))
+        foreach (var item in pending.Where(item => item.Kind == LocationWriteKind.Version))
         {
             foreach (var device in devicesToMove.Where(device => device.LocationId == item.ExistingLocation!.Id))
             {
@@ -512,6 +589,7 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 foreach (var matchingDevice in matchingDevices)
                 {
                     matchingDevice.LocationId = targetLocation.Id;
+                    matchingDevice.DeviceConfigurationId = kafkaConfiguration.Id;
                 }
 
                 continue;
@@ -533,19 +611,161 @@ public sealed class ImportCflConfigHostedService : IHostedService
             newDeviceCount++;
         }
 
+        var controllerLocationIdentifiers = mappedLocations
+            .Where(location => location.ControllerConfiguration is not null)
+            .Select(location => location.Location.LocationIdentifier)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var expectedControllerDeviceIdentifiers = controllerLocationIdentifiers
+            .Select(BuildControllerDeviceIdentifier)
+            .Select(identifier => identifier.ToUpperInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        var existingControllerDevices = await _configContext.Devices
+            .Where(device => expectedControllerDeviceIdentifiers.Contains(device.DeviceIdentifier.ToUpper()))
+            .ToListAsync(cancellationToken);
+        var controllerDevicesByIdentifier = existingControllerDevices
+            .GroupBy(device => device.DeviceIdentifier, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        var newControllerDeviceCount = 0;
+        foreach (var mappedLocation in mappedLocations.Where(location => location.ControllerConfiguration is not null))
+        {
+            var locationIdentifier = mappedLocation.Location.LocationIdentifier;
+            var controllerMetadata = mappedLocation.ControllerConfiguration!;
+            if (!targetLocationsByIdentifier.TryGetValue(locationIdentifier, out var targetLocation))
+            {
+                throw new InvalidOperationException(
+                    $"The target location for physical controller device {locationIdentifier} could not be resolved.");
+            }
+
+            var controllerConfiguration = controllerConfigurations[BuildControllerKey(controllerMetadata)];
+            var deviceIdentifier = BuildControllerDeviceIdentifier(locationIdentifier);
+            if (controllerDevicesByIdentifier.TryGetValue(deviceIdentifier, out var matchingDevices))
+            {
+                if (matchingDevices.Count > 1)
+                {
+                    _logger.LogWarning(
+                        "Found {Count} existing physical controller devices with identifier {DeviceIdentifier}; all were updated and no additional device was created.",
+                        matchingDevices.Count,
+                        deviceIdentifier);
+                }
+
+                foreach (var matchingDevice in matchingDevices)
+                {
+                    matchingDevice.LocationId = targetLocation.Id;
+                    matchingDevice.DeviceConfigurationId = controllerConfiguration.Id;
+                    matchingDevice.LoggingEnabled = false;
+                }
+
+                continue;
+            }
+
+            _configContext.Devices.Add(new Device
+            {
+                DeviceIdentifier = deviceIdentifier,
+                DeviceProperties = new Dictionary<string, object>(),
+                LoggingEnabled = false,
+                Ipaddress = "0.0.0.0",
+                DeviceStatus = DeviceStatus.Active,
+                DeviceType = DeviceTypes.SignalController,
+                Notes = "Created by the CFL configuration importer from controller inventory metadata.",
+                LocationId = targetLocation.Id,
+                DeviceConfigurationId = controllerConfiguration.Id,
+                CreatedBy = ImportCreatedBy
+            });
+            newControllerDeviceCount++;
+        }
+
         await _configContext.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
 
         _logger.LogInformation(
-            "Ensured one Kafka device identifier per imported signal; created {Count} new devices.",
-            newDeviceCount);
+            "Ensured Kafka and physical controller devices for imported signals; created {KafkaDeviceCount} Kafka devices and {ControllerDeviceCount} physical controller devices.",
+            newDeviceCount,
+            newControllerDeviceCount);
     }
 
-    private async Task<KafkaPreflight> GetKafkaPreflightAsync(
+    private async Task<Dictionary<ControllerKey, DeviceConfiguration>> EnsureControllerConfigurationsAsync(
         IEnumerable<CflMappedLocation> mappedLocations,
         CancellationToken cancellationToken)
     {
-        var expectedDeviceIdentifiers = mappedLocations
+        var requiredMetadata = mappedLocations
+            .Select(location => location.ControllerConfiguration)
+            .Where(configuration => configuration is not null)
+            .Select(configuration => configuration!)
+            .GroupBy(BuildControllerKey)
+            .Select(group => group.First())
+            .ToList();
+        var result = new Dictionary<ControllerKey, DeviceConfiguration>();
+        if (requiredMetadata.Count == 0)
+        {
+            return result;
+        }
+
+        var products = await _configContext.Products.ToListAsync(cancellationToken);
+        var configurations = await _configContext.DeviceConfigurations
+            .Include(configuration => configuration.Product)
+            .ToListAsync(cancellationToken);
+
+        foreach (var metadata in requiredMetadata)
+        {
+            var key = BuildControllerKey(metadata);
+            var product = products.FirstOrDefault(candidate =>
+                string.Equals(candidate.Manufacturer?.Trim(), metadata.Manufacturer, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(candidate.Model?.Trim(), metadata.Model, StringComparison.OrdinalIgnoreCase));
+            if (product is null)
+            {
+                product = new Product
+                {
+                    Manufacturer = metadata.Manufacturer,
+                    Model = metadata.Model,
+                    Notes = "Created by the CFL configuration importer from controller inventory metadata.",
+                    CreatedBy = ImportCreatedBy
+                };
+                _configContext.Products.Add(product);
+                products.Add(product);
+            }
+
+            var configuration = configurations.FirstOrDefault(candidate =>
+                candidate.Product is not null &&
+                string.Equals(candidate.Product.Manufacturer?.Trim(), metadata.Manufacturer, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(candidate.Product.Model?.Trim(), metadata.Model, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(candidate.Description?.Trim(), metadata.Firmware, StringComparison.OrdinalIgnoreCase));
+            if (configuration is null)
+            {
+                configuration = new DeviceConfiguration
+                {
+                    Description = metadata.Firmware,
+                    Notes = "Controller firmware imported from CFL controller inventory metadata.",
+                    Protocol = TransportProtocols.Unknown,
+                    Port = 0,
+                    Path = null,
+                    Query = [],
+                    ConnectionProperties = new Dictionary<string, object>(),
+                    ConnectionTimeout = 2000,
+                    OperationTimeout = 2000,
+                    LoggingOffset = 0,
+                    Decoders = [],
+                    UserName = null,
+                    Password = null,
+                    Product = product,
+                    CreatedBy = ImportCreatedBy
+                };
+                _configContext.DeviceConfigurations.Add(configuration);
+                configurations.Add(configuration);
+            }
+
+            result.Add(key, configuration);
+        }
+
+        return result;
+    }
+
+    private async Task<DevicePreflight> GetDevicePreflightAsync(
+        IEnumerable<CflMappedLocation> mappedLocations,
+        CancellationToken cancellationToken)
+    {
+        var mapped = mappedLocations.ToList();
+        var expectedDeviceIdentifiers = mapped
             .Select(location => BuildKafkaDeviceIdentifier(location.Location.LocationIdentifier))
             .Select(identifier => identifier.ToUpperInvariant())
             .ToHashSet(StringComparer.Ordinal);
@@ -557,16 +777,188 @@ public sealed class ImportCflConfigHostedService : IHostedService
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var configurationExists = await _configContext.DeviceConfigurations
             .AnyAsync(
-                configuration => configuration.Description.ToUpper() == KafkaConfigurationName.ToUpper(),
+                configuration => configuration.Description.ToUpper() == KafkaConfigurationName.ToUpper() &&
+                                 configuration.Protocol == TransportProtocols.Kafka,
                 cancellationToken);
 
-        return new KafkaPreflight(
+        var physicalControllers = mapped
+            .Where(location => location.ControllerConfiguration is not null)
+            .ToList();
+        var controllerSynchronizationRequired = false;
+        if (physicalControllers.Count > 0)
+        {
+            var products = await _configContext.Products.ToListAsync(cancellationToken);
+            var configurations = await _configContext.DeviceConfigurations
+                .Include(configuration => configuration.Product)
+                .ToListAsync(cancellationToken);
+            var expectedControllerIdentifiers = physicalControllers
+                .Select(location => BuildControllerDeviceIdentifier(location.Location.LocationIdentifier).ToUpperInvariant())
+                .ToHashSet(StringComparer.Ordinal);
+            var devices = await _configContext.Devices
+                .Where(device => expectedControllerIdentifiers.Contains(device.DeviceIdentifier.ToUpper()))
+                .ToListAsync(cancellationToken);
+
+            foreach (var mappedLocation in physicalControllers)
+            {
+                var metadata = mappedLocation.ControllerConfiguration!;
+                var product = products.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Manufacturer?.Trim(), metadata.Manufacturer, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidate.Model?.Trim(), metadata.Model, StringComparison.OrdinalIgnoreCase));
+                var configuration = configurations.FirstOrDefault(candidate =>
+                    candidate.Product is not null &&
+                    string.Equals(candidate.Product.Manufacturer?.Trim(), metadata.Manufacturer, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidate.Product.Model?.Trim(), metadata.Model, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidate.Description?.Trim(), metadata.Firmware, StringComparison.OrdinalIgnoreCase));
+                var deviceIdentifier = BuildControllerDeviceIdentifier(mappedLocation.Location.LocationIdentifier);
+                var device = devices.FirstOrDefault(candidate =>
+                    string.Equals(candidate.DeviceIdentifier, deviceIdentifier, StringComparison.OrdinalIgnoreCase));
+
+                if (product is null || configuration is null || device is null ||
+                    device.DeviceConfigurationId != configuration.Id || device.LoggingEnabled)
+                {
+                    controllerSynchronizationRequired = true;
+                    break;
+                }
+            }
+        }
+
+        return new DevicePreflight(
             expectedDeviceIdentifiers.Count(identifier => !existingDeviceIdentifierSet.Contains(identifier)),
-            configurationExists);
+            configurationExists,
+            controllerSynchronizationRequired);
     }
 
     private static string BuildKafkaDeviceIdentifier(string locationIdentifier) =>
         $"{KafkaDevicePrefix}{locationIdentifier}";
+
+    private static string BuildControllerDeviceIdentifier(string locationIdentifier) =>
+        locationIdentifier;
+
+    private static ControllerKey BuildControllerKey(CflControllerConfiguration configuration) => new(
+        configuration.Manufacturer.Trim().ToUpperInvariant(),
+        configuration.Model.Trim().ToUpperInvariant(),
+        configuration.Firmware.Trim().ToUpperInvariant());
+
+    private void ApplyLocationUpdate(Location target, Location source)
+    {
+        target.LocationIdentifier = source.LocationIdentifier;
+        target.PrimaryName = source.PrimaryName;
+        target.SecondaryName = source.SecondaryName;
+        target.Latitude = source.Latitude;
+        target.Longitude = source.Longitude;
+        target.ChartEnabled = source.ChartEnabled;
+        target.Note = source.Note;
+        target.PedsAre1to1 = source.PedsAre1to1;
+        target.LocationTypeId = source.LocationTypeId;
+        target.Jurisdiction = source.Jurisdiction;
+        target.Region = source.Region;
+        target.Areas.Clear();
+        foreach (var area in source.Areas)
+        {
+            target.Areas.Add(area);
+        }
+
+        target.Modified = DateTimeOffset.UtcNow;
+        target.ModifiedBy = ImportCreatedBy;
+        SynchronizeApproaches(target, source.Approaches);
+    }
+
+    private void SynchronizeApproaches(Location target, IEnumerable<Approach> mappedApproaches)
+    {
+        var remainingApproaches = target.Approaches.ToList();
+        foreach (var mappedApproach in mappedApproaches)
+        {
+            var mappedIsPedestrianConfiguration = IsPedestrianConfiguration(mappedApproach);
+            var matchingApproach = remainingApproaches.FirstOrDefault(candidate =>
+                candidate.DirectionTypeId == mappedApproach.DirectionTypeId &&
+                candidate.ProtectedPhaseNumber == mappedApproach.ProtectedPhaseNumber &&
+                candidate.IsProtectedPhaseOverlap == mappedApproach.IsProtectedPhaseOverlap &&
+                IsPedestrianConfiguration(candidate) == mappedIsPedestrianConfiguration &&
+                (!mappedIsPedestrianConfiguration ||
+                 candidate.PedestrianPhaseNumber == mappedApproach.PedestrianPhaseNumber));
+            if (matchingApproach is null)
+            {
+                mappedApproach.Location = target;
+                target.Approaches.Add(mappedApproach);
+                continue;
+            }
+
+            remainingApproaches.Remove(matchingApproach);
+            matchingApproach.Description = mappedApproach.Description;
+            matchingApproach.Mph = mappedApproach.Mph;
+            matchingApproach.ProtectedPhaseNumber = mappedApproach.ProtectedPhaseNumber;
+            matchingApproach.IsProtectedPhaseOverlap = mappedApproach.IsProtectedPhaseOverlap;
+            matchingApproach.PermissivePhaseNumber = mappedApproach.PermissivePhaseNumber;
+            matchingApproach.IsPermissivePhaseOverlap = mappedApproach.IsPermissivePhaseOverlap;
+            matchingApproach.PedestrianPhaseNumber = mappedApproach.PedestrianPhaseNumber;
+            matchingApproach.IsPedestrianPhaseOverlap = mappedApproach.IsPedestrianPhaseOverlap;
+            matchingApproach.DirectionTypeId = mappedApproach.DirectionTypeId;
+            matchingApproach.Modified = DateTimeOffset.UtcNow;
+            matchingApproach.ModifiedBy = ImportCreatedBy;
+            SynchronizeDetectors(matchingApproach, mappedApproach.Detectors);
+        }
+
+        foreach (var removedApproach in remainingApproaches)
+        {
+            target.Approaches.Remove(removedApproach);
+            _configContext.Approaches.Remove(removedApproach);
+        }
+    }
+
+    private static bool IsPedestrianConfiguration(Approach approach) =>
+        approach.Detectors.Count == 0 && approach.PedestrianPhaseNumber.HasValue;
+
+    private void SynchronizeDetectors(Approach target, IEnumerable<Detector> mappedDetectors)
+    {
+        var remainingDetectors = target.Detectors.ToList();
+        foreach (var mappedDetector in mappedDetectors)
+        {
+            var matchingDetector = remainingDetectors.FirstOrDefault(candidate =>
+                string.Equals(
+                    candidate.DectectorIdentifier,
+                    mappedDetector.DectectorIdentifier,
+                    StringComparison.OrdinalIgnoreCase));
+            matchingDetector ??= remainingDetectors.Count(candidate =>
+                    candidate.DetectorChannel == mappedDetector.DetectorChannel) == 1
+                ? remainingDetectors.Single(candidate =>
+                    candidate.DetectorChannel == mappedDetector.DetectorChannel)
+                : null;
+
+            if (matchingDetector is null)
+            {
+                mappedDetector.Approach = target;
+                target.Detectors.Add(mappedDetector);
+                continue;
+            }
+
+            remainingDetectors.Remove(matchingDetector);
+            matchingDetector.DectectorIdentifier = mappedDetector.DectectorIdentifier;
+            matchingDetector.DetectorChannel = mappedDetector.DetectorChannel;
+            matchingDetector.DistanceFromStopBar = mappedDetector.DistanceFromStopBar;
+            matchingDetector.MinSpeedFilter = mappedDetector.MinSpeedFilter;
+            matchingDetector.DateAdded = mappedDetector.DateAdded;
+            matchingDetector.LaneNumber = mappedDetector.LaneNumber;
+            matchingDetector.MovementType = mappedDetector.MovementType;
+            matchingDetector.LaneType = mappedDetector.LaneType;
+            matchingDetector.DetectionHardware = mappedDetector.DetectionHardware;
+            matchingDetector.DecisionPoint = mappedDetector.DecisionPoint;
+            matchingDetector.MovementDelay = mappedDetector.MovementDelay;
+            matchingDetector.LatencyCorrection = mappedDetector.LatencyCorrection;
+            matchingDetector.Modified = DateTimeOffset.UtcNow;
+            matchingDetector.ModifiedBy = ImportCreatedBy;
+            matchingDetector.DetectionTypes.Clear();
+            foreach (var detectionType in mappedDetector.DetectionTypes)
+            {
+                matchingDetector.DetectionTypes.Add(detectionType);
+            }
+        }
+
+        foreach (var removedDetector in remainingDetectors)
+        {
+            target.Detectors.Remove(removedDetector);
+            _configContext.Detectors.Remove(removedDetector);
+        }
+    }
 
     private static void PreserveDetectorConfiguration(Location mapped, Location existing)
     {
@@ -575,10 +967,16 @@ public sealed class ImportCflConfigHostedService : IHostedService
             .Where(detector => !string.IsNullOrWhiteSpace(detector.DectectorIdentifier))
             .GroupBy(detector => detector.DectectorIdentifier, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+        var existingDetectorsByChannel = existing.Approaches
+            .SelectMany(approach => approach.Detectors)
+            .GroupBy(detector => detector.DetectorChannel)
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single());
 
         foreach (var detector in mapped.Approaches.SelectMany(approach => approach.Detectors))
         {
-            if (!existingDetectors.TryGetValue(detector.DectectorIdentifier, out var existingDetector))
+            if (!existingDetectors.TryGetValue(detector.DectectorIdentifier, out var existingDetector) &&
+                !existingDetectorsByChannel.TryGetValue(detector.DetectorChannel, out existingDetector))
             {
                 continue;
             }
@@ -600,6 +998,12 @@ public sealed class ImportCflConfigHostedService : IHostedService
 
             foreach (var detectionType in existingDetector.DetectionTypes)
             {
+                if (CflConfigurationMapper.IsImporterManagedDetectionType(detectionType.Id) ||
+                    detector.DetectionTypes.Any(mappedType => mappedType.Id == detectionType.Id))
+                {
+                    continue;
+                }
+
                 detector.DetectionTypes.Add(new DetectionType { Id = detectionType.Id });
             }
         }
@@ -609,20 +1013,36 @@ public sealed class ImportCflConfigHostedService : IHostedService
     {
         "insert-only" => ImportMode.InsertOnly,
         "version" => ImportMode.Version,
-        _ => throw new InvalidOperationException("--mode must be either 'insert-only' or 'version'.")
+        "update" => ImportMode.Update,
+        _ => throw new InvalidOperationException("--mode must be 'insert-only', 'version', or 'update'.")
     };
 
     private enum ImportMode
     {
         InsertOnly,
-        Version
+        Version,
+        Update
+    }
+
+    private enum LocationWriteKind
+    {
+        Insert,
+        Version,
+        Update
     }
 
     private sealed record PendingLocationWrite(
         CflMappedLocation MappedLocation,
-        Location? ExistingLocation);
+        Location? ExistingLocation,
+        LocationWriteKind Kind);
 
-    private sealed record KafkaPreflight(
-        int MissingDeviceCount,
-        bool ConfigurationExists);
+    private readonly record struct ControllerKey(
+        string Manufacturer,
+        string Model,
+        string Firmware);
+
+    private sealed record DevicePreflight(
+        int MissingKafkaDeviceCount,
+        bool KafkaConfigurationExists,
+        bool ControllerSynchronizationRequired);
 }
