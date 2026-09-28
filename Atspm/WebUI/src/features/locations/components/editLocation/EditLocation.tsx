@@ -144,6 +144,7 @@ function ApproachesTab() {
       pedestrianPhaseNumber: !pedsAre1to1
         ? approach.protectedPhaseNumber
         : null,
+      isPedestrianPhaseOverlap: false,
     }))
 
     updateApproachesInStore(updatedApproaches)
@@ -164,6 +165,7 @@ function ApproachesTab() {
             data: {
               pedestrianDetectors: app.pedestrianDetectors,
               pedestrianPhaseNumber: app.pedestrianPhaseNumber,
+              isPedestrianPhaseOverlap: app.isPedestrianPhaseOverlap,
             },
           })
         )
