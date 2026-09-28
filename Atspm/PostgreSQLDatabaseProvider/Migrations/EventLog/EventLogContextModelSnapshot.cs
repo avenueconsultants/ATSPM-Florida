@@ -94,6 +94,102 @@ namespace Utah.Udot.ATSPM.PostgreSQLDatabaseProvider.Migrations.EventLog
 
                     b.HasDiscriminator().HasValue("SpeedEvent");
                 });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaCompressedHourState", b =>
+                {
+                    b.Property<string>("LocationIdentifier")
+                        .HasMaxLength(10)
+                        .IsUnicode(false)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<int>("DeviceId").HasColumnType("integer");
+                    b.Property<DateTime>("EventHourStart").HasColumnType("timestamp");
+                    b.Property<DateTimeOffset?>("FinalizedUtc").HasColumnType("timestamp with time zone");
+                    b.Property<DateTimeOffset>("LastCompactedUtc").HasColumnType("timestamp with time zone");
+                    b.Property<bool>("TimingPlansDirty").HasColumnType("boolean");
+                    b.Property<DateTimeOffset?>("TimingPlansProcessedUtc").HasColumnType("timestamp with time zone");
+
+                    b.HasKey("LocationIdentifier", "DeviceId", "EventHourStart");
+                    b.HasIndex("FinalizedUtc", "EventHourStart").HasDatabaseName("IX_KafkaHourState_Finalization");
+                    b.HasIndex("TimingPlansDirty", "EventHourStart").HasDatabaseName("IX_KafkaHourState_Timing");
+                    b.ToTable("KafkaCompressedHourState", t => t.HasComment("Kafka compressed-hour processing state"));
+                });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaIngestionBatch", b =>
+                {
+                    b.Property<long>("Generation").HasColumnType("bigint");
+                    b.Property<Guid>("Id").ValueGeneratedOnAdd().HasColumnType("uuid");
+                    b.Property<int>("AcceptedCount").HasColumnType("integer");
+                    b.Property<string>("ConsumerGroup").IsRequired().HasMaxLength(255).IsUnicode(false).HasColumnType("character varying(255)");
+                    b.Property<DateTimeOffset>("CreatedUtc").HasColumnType("timestamp with time zone");
+                    b.Property<long>("EndOffset").HasColumnType("bigint");
+                    b.Property<int>("MessageCount").HasColumnType("integer");
+                    b.Property<int>("Partition").HasColumnType("integer");
+                    b.Property<int>("RejectedCount").HasColumnType("integer");
+                    b.Property<long>("StartOffset").HasColumnType("bigint");
+                    b.Property<string>("Topic").IsRequired().HasMaxLength(249).IsUnicode(false).HasColumnType("character varying(249)");
+
+                    b.HasKey("Id");
+                    b.HasIndex("CreatedUtc").HasDatabaseName("IX_KafkaIngestionBatch_CreatedUtc");
+                    b.HasIndex("ConsumerGroup", "Topic", "Partition", "Generation", "StartOffset")
+                        .IsUnique()
+                        .HasDatabaseName("IX_KafkaIngestionBatch_Offset");
+                    b.ToTable("KafkaIngestionBatch", t => t.HasComment("Kafka partition batch audit metadata"));
+                });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaIngestionCheckpoint", b =>
+                {
+                    b.Property<long>("Generation").HasColumnType("bigint");
+                    b.Property<string>("ConsumerGroup").HasMaxLength(255).IsUnicode(false).HasColumnType("character varying(255)");
+                    b.Property<string>("Topic").HasMaxLength(249).IsUnicode(false).HasColumnType("character varying(249)");
+                    b.Property<int>("Partition").HasColumnType("integer");
+                    b.Property<long>("NextOffset").HasColumnType("bigint");
+                    b.Property<string>("TopicId").HasMaxLength(64).IsUnicode(false).HasColumnType("character varying(64)");
+                    b.Property<DateTimeOffset>("UpdatedUtc").HasColumnType("timestamp with time zone");
+
+                    b.HasKey("ConsumerGroup", "Topic", "Partition");
+                    b.ToTable("KafkaIngestionCheckpoint", t => t.HasComment("Authoritative Kafka partition checkpoints"));
+                });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaEventSegment", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasAnnotation("Npgsql:ValueGenerationStrategy", NpgsqlValueGenerationStrategy.IdentityByDefaultColumn);
+                    b.Property<Guid>("BatchId").HasColumnType("uuid");
+                    b.Property<bool>("ContainsTimingPlanEvents").HasColumnType("boolean");
+                    b.Property<DateTimeOffset>("CreatedUtc").HasColumnType("timestamp with time zone");
+                    b.Property<byte[]>("Data").IsRequired().HasColumnType("bytea");
+                    b.Property<int>("DeviceId").HasColumnType("integer");
+                    b.Property<int>("EventCount").HasColumnType("integer");
+                    b.Property<DateTime>("EventHourStart").HasColumnType("timestamp");
+                    b.Property<DateTime>("FirstEventTimestampLocal").HasColumnType("timestamp");
+                    b.Property<DateTime>("LastEventTimestampLocal").HasColumnType("timestamp");
+                    b.Property<string>("LocationIdentifier").IsRequired().HasMaxLength(10).IsUnicode(false).HasColumnType("character varying(10)");
+
+                    b.HasKey("Id");
+                    b.HasIndex("BatchId");
+                    b.HasIndex("CreatedUtc").HasDatabaseName("IX_KafkaEventSegment_CreatedUtc");
+                    b.HasIndex("LocationIdentifier", "DeviceId", "EventHourStart", "Id")
+                        .HasDatabaseName("IX_KafkaSegment_Compaction");
+                    b.ToTable("KafkaEventSegment", t => t.HasComment("Temporary compressed Kafka event segments"));
+                });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaEventSegment", b =>
+                {
+                    b.HasOne("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaIngestionBatch", "Batch")
+                        .WithMany("Segments")
+                        .HasForeignKey("BatchId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                    b.Navigation("Batch");
+                });
+
+            modelBuilder.Entity("Utah.Udot.Atspm.Data.Models.EventLogModels.KafkaIngestionBatch", b =>
+                {
+                    b.Navigation("Segments");
+                });
 #pragma warning restore 612, 618
         }
     }

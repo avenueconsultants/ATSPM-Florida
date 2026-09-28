@@ -1,0 +1,2 @@
+# Migration metadata is required by EF discovery and offline source snapshots.
+!20260815120000_AddKafkaEventStaging.Designer.cs

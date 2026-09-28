@@ -61,6 +61,11 @@ namespace Utah.Udot.Atspm.Data
         /// </summary>
         public virtual DbSet<CompressedEventLogs<PedestrianCounter>> PedestrianCounters { get; set; }
 
+        public virtual DbSet<KafkaIngestionCheckpoint> KafkaIngestionCheckpoints { get; set; }
+        public virtual DbSet<KafkaIngestionBatch> KafkaIngestionBatches { get; set; }
+        public virtual DbSet<KafkaEventSegment> KafkaEventSegments { get; set; }
+        public virtual DbSet<KafkaCompressedHourState> KafkaCompressedHourStates { get; set; }
+
         /// <inheritdoc/>
         protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
         {
@@ -94,6 +99,53 @@ namespace Utah.Udot.Atspm.Data
 
                 builder.Property(e => e.Data)
                 .HasConversion<CompressedListConverter<EventLogModelBase>, AbstractListComparer<EventLogModelBase>>();
+            });
+
+            modelBuilder.Entity<KafkaIngestionCheckpoint>(builder =>
+            {
+                builder.ToTable("KafkaIngestionCheckpoint", table => table.HasComment("Authoritative Kafka partition checkpoints"));
+                builder.Property(e => e.TopicId).HasMaxLength(64);
+                builder.HasKey(e => new { e.ConsumerGroup, e.Topic, e.Partition });
+                builder.Property(e => e.ConsumerGroup).HasMaxLength(255);
+                builder.Property(e => e.Topic).HasMaxLength(249);
+            });
+
+            modelBuilder.Entity<KafkaIngestionBatch>(builder =>
+            {
+                builder.ToTable("KafkaIngestionBatch", table => table.HasComment("Kafka partition batch audit metadata"));
+                builder.HasKey(e => e.Id);
+                builder.Property(e => e.ConsumerGroup).HasMaxLength(255);
+                builder.Property(e => e.Topic).HasMaxLength(249);
+                builder.HasIndex(e => new { e.ConsumerGroup, e.Topic, e.Partition, e.Generation, e.StartOffset })
+                    .IsUnique()
+                    .HasDatabaseName("IX_KafkaIngestionBatch_Offset");
+                builder.HasIndex(e => e.CreatedUtc).HasDatabaseName("IX_KafkaIngestionBatch_CreatedUtc");
+            });
+
+            modelBuilder.Entity<KafkaEventSegment>(builder =>
+            {
+                builder.ToTable("KafkaEventSegment", table => table.HasComment("Temporary compressed Kafka event segments"));
+                builder.HasKey(e => e.Id);
+                builder.Property(e => e.Id).ValueGeneratedOnAdd();
+                builder.Property(e => e.LocationIdentifier).HasMaxLength(10);
+                builder.HasOne(e => e.Batch)
+                    .WithMany(e => e.Segments)
+                    .HasForeignKey(e => e.BatchId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                builder.HasIndex(e => new { e.LocationIdentifier, e.DeviceId, e.EventHourStart, e.Id })
+                    .HasDatabaseName("IX_KafkaSegment_Compaction");
+                builder.HasIndex(e => e.CreatedUtc).HasDatabaseName("IX_KafkaEventSegment_CreatedUtc");
+            });
+
+            modelBuilder.Entity<KafkaCompressedHourState>(builder =>
+            {
+                builder.ToTable("KafkaCompressedHourState", table => table.HasComment("Kafka compressed-hour processing state"));
+                builder.HasKey(e => new { e.LocationIdentifier, e.DeviceId, e.EventHourStart });
+                builder.Property(e => e.LocationIdentifier).HasMaxLength(10);
+                builder.HasIndex(e => new { e.TimingPlansDirty, e.EventHourStart })
+                    .HasDatabaseName("IX_KafkaHourState_Timing");
+                builder.HasIndex(e => new { e.FinalizedUtc, e.EventHourStart })
+                    .HasDatabaseName("IX_KafkaHourState_Finalization");
             });
 
             OnModelCreatingPartial(modelBuilder);
