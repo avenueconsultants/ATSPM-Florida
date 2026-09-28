@@ -35,6 +35,7 @@ namespace Utah.Udot.Atspm.Infrastructure.Extensions
         {
             var result = repo.GetList()
                 .Where(w => w.LoggingEnabled)
+                .Where(w => w.DeviceConfiguration == null || w.DeviceConfiguration.Protocol != TransportProtocols.Kafka)
                 .Where(w => queryOptions.DeviceType == DeviceTypes.Unknown || w.DeviceType == queryOptions.DeviceType)
                 .Where(w => queryOptions.DeviceStatus == DeviceStatus.Unknown || w.DeviceStatus == queryOptions.DeviceStatus)
                 .Where(w => queryOptions.TransportProtocol == TransportProtocols.Unknown || w.DeviceConfiguration.Protocol == queryOptions.TransportProtocol)

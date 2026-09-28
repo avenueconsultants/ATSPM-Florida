@@ -83,4 +83,5 @@ h =>
 });
 
 var cmdParser = cmdBuilder.Build();
-await cmdParser.InvokeAsync(args);
+var commandExitCode = await cmdParser.InvokeAsync(args);
+return Environment.ExitCode != 0 ? Environment.ExitCode : commandExitCode;
