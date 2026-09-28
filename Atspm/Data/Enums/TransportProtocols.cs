@@ -49,7 +49,12 @@ namespace Utah.Udot.Atspm.Data.Enums
 
         /// <summary>
         /// Supports MQTT Protocol
-        ///     
-        Mqtt
+        /// </summary>
+        Mqtt,
+
+        /// <summary>
+        /// Supports Apache Kafka event streams
+        /// </summary>
+        Kafka
     }
 }

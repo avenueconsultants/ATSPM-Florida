@@ -71,5 +71,23 @@ namespace Utah.Udot.Atspm.Data.Enums
         /// </summary> 
         [Display(Name = "LiDar", Order = 7)]
         LiDar = 7,
+
+        /// <summary>
+        /// Generic radar detection hardware
+        /// </summary>
+        [Display(Name = "Radar", Order = 8)]
+        Radar = 8,
+
+        /// <summary>
+        /// Microwave vehicle detection system
+        /// </summary>
+        [Display(Name = "MVDS", Order = 9)]
+        MVDS = 9,
+
+        /// <summary>
+        /// Generic magnetometer detection hardware
+        /// </summary>
+        [Display(Name = "Magnetometer", Order = 10)]
+        Magnetometer = 10,
     }
 }
