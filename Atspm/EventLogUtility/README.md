@@ -7,7 +7,7 @@ The physical-device `log` command and its 15-minute schedule are unchanged. Kafk
 ## Prerequisites
 
 - PostgreSQL must be the configured `EventLogContext` provider, and the `AddKafkaEventStaging` migration must be applied. It includes topic identity and checkpoint generations. The staging tables are `KafkaIngestionCheckpoint`, `KafkaIngestionBatch`, `KafkaEventSegment`, and `KafkaCompressedHourState`.
-- Import the current CFL first. It creates one stable pseudo-device named `KAFKA-{LocationIdentifier}` per signal. The device must be active and have logging enabled.
+- Import the current CFL first. It creates one stable pseudo-device named `KAFKA-{LocationIdentifier}` per signal, including locations with incomplete approach/detector configuration. The device must be active and have logging enabled; approaches and detectors can be configured later without blocking raw event collection.
 - The Kafka source topic must exist and be reachable over plaintext. Start with 48 partitions and 24-hour raw-event retention (`retention.ms=86400000`).
 - Producers must key every event by its exact seven-byte `LocationIdentifier`, such as `SEM1005`. This key keeps each location ordered within a Kafka partition.
 - The UTF-8 message value must be JSON containing integer `timestamp`, `code`, and `param` properties. `timestamp` is Unix epoch milliseconds in UTC; `code` and `param` must fit signed 16-bit integers.

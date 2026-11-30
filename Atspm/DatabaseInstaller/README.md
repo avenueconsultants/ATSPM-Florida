@@ -99,9 +99,9 @@ dotnet run --project DatabaseInstaller -- transfer-config \
 ## `import-cfl-config`
 
 Imports the flattened location, approach, and detector configuration exposed by CFL Smart Roads.
-The importer groups rows into ATSPM locations, phase approaches, and detectors; removes exact duplicates;
-quarantines rows with missing detector channels or invalid required phase values; and emits review warnings
-for phase relationships that the ATSPM approach model cannot represent without interpretation.
+The importer groups rows into ATSPM locations, phase approaches, and detectors and removes exact duplicates.
+It imports locations and Kafka devices even when approach or detector configuration is incomplete, retaining
+usable approaches and detectors and emitting warnings for configuration that needs manual review.
 
 ### Options
 
@@ -111,17 +111,21 @@ for phase relationships that the ATSPM approach model cannot represent without i
 - `--effective-date` sets the start of inserted locations and imported location versions; the current UTC time is used by default. Existing start dates are preserved in `update` mode.
 - `--agency` limits the import to an exact, case-insensitive `operating_agency` match
 - `--dry-run` downloads, validates, and compares without writing
-- `--strict` aborts without writing when the feed contains any validation errors
+- `--strict` aborts without writing when the feed contains any validation errors. Incomplete approach/detector configuration produces warnings and does not prevent importing the location and Kafka device.
 
 ### Notes
 
 - `insert-only` never modifies a location identifier that already exists.
 - `version` skips unchanged locations and creates a new ATSPM version when mapped configuration changed.
-- `update` skips unchanged locations and updates the latest active location in place when mapped configuration changed. It preserves the location's ID, start date, version action, devices, and matching approach/detector IDs. Approaches and detectors no longer present in the feed are removed from that location.
+- `update` skips unchanged locations and updates the latest active location in place when complete mapped configuration changed. It preserves the location's ID, start date, version action, devices, and matching approach/detector IDs. With complete configuration, approaches and detectors no longer present in the feed are removed from that location.
 - In `version` mode, existing devices are moved to the newly created location version. In `update` mode, they remain attached to the existing location ID.
 - A shared device configuration named `Kafka` is created when it does not exist and uses the `Kafka` transport protocol.
 - `TransportProtocols` is stored by name. Deploy or rebuild Config API and every other configuration-database reader with the `Kafka` enum member before running the importer for the first time; older binaries cannot deserialize rows whose protocol is `Kafka`.
 - One active, logging-enabled `SignalController` device is created per canonical signal with identifier `KAFKA-{LocationIdentifier}` and IP address `0.0.0.0`.
+- A location does not require detectors or approaches to collect Kafka events. Missing detector channels or invalid detector phases omit the affected detectors; a valid direction and lane phase still create a detectorless approach with available speed, permissive, and pedestrian configuration. If no usable approaches remain, the location and Kafka device are still created. Channels and phases are never invented to fill missing configuration.
+- Incomplete approach/detector configuration emits warnings, including `no-valid-detectors` or `no-valid-approaches`. Missing/invalid signal identifiers, identifier collisions, conflicting location identity/coordinates, and overlong location names remain validation errors that prevent that location from being imported.
+- When an existing location's feed has incomplete approach/detector rows, `update` and `version` preserve its existing configuration, including manual repairs. Missing Kafka devices are still provisioned. Once the feed is complete, those modes can apply its corrected configuration normally.
+- Newly enabled Kafka locations collect events encountered after the device-cache refresh, including retained events encountered during catch-up. Previously discarded events are not automatically replayed; older history requires a separate replay/backfill if still available from the source.
 - Existing Kafka device identifiers are reused and moved to the latest location version without overwriting their settings.
 - Existing detector tuning fields and manually assigned roles outside Basic, Advance Count, Stop Bar Presence, and Advance Presence are preserved when their generated detector identifiers or unique detector channels match. The importer recalculates its managed roles from the feed, including removing a previously imported Advance Count assignment.
 - Missing signals in the source feed are never deleted or disabled.

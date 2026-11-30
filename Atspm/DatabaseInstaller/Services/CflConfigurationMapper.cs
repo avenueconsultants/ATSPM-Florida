@@ -47,6 +47,7 @@ public sealed class CflMappedLocation
     public required Location Location { get; init; }
     public required string JurisdictionName { get; init; }
     public CflControllerConfiguration? ControllerConfiguration { get; init; }
+    public bool HasIncompleteConfiguration { get; init; }
 }
 
 public sealed class CflImportPlan
@@ -270,18 +271,18 @@ public sealed class CflConfigurationMapper
             }
         }
 
-        if (preparedRows.Count == 0)
+        var detectorRows = preparedRows.Where(row => row.HasDetector).ToList();
+        if (detectorRows.Count == 0)
         {
             AddIssueOnce(
                 plan,
-                CflImportIssueSeverity.Error,
+                CflImportIssueSeverity.Warning,
                 "no-valid-detectors",
                 signalId,
-                "No valid detector rows remained, so the location was not created.");
-            return;
+                "No valid detectors could be mapped. The location and Kafka device will still be imported for event collection.");
         }
 
-        AssignDetectionTypes(signalId, preparedRows, plan);
+        AssignDetectionTypes(signalId, detectorRows, plan);
 
         var maintainingAgency = MostCommonText(rows.Select(row => row.MaintainingAgency));
         var note = string.IsNullOrWhiteSpace(maintainingAgency)
@@ -322,15 +323,12 @@ public sealed class CflConfigurationMapper
                      .ThenBy(group => group.Key.Movement))
         {
             var approach = MapApproach(signalId, approachGroup.Key, approachGroup.ToList(), effectiveDate, plan);
-            if (approach.Detectors.Count > 0)
-            {
-                ApplyPedestrianValueToVehicleApproach(
-                    signalId,
-                    approach,
-                    pedestrianRelationships,
-                    plan);
-                location.Approaches.Add(approach);
-            }
+            ApplyPedestrianValueToVehicleApproach(
+                signalId,
+                approach,
+                pedestrianRelationships,
+                plan);
+            location.Approaches.Add(approach);
         }
 
         if (!location.PedsAre1to1)
@@ -345,18 +343,18 @@ public sealed class CflConfigurationMapper
         {
             AddIssueOnce(
                 plan,
-                CflImportIssueSeverity.Error,
+                CflImportIssueSeverity.Warning,
                 "no-valid-approaches",
                 signalId,
-                "No valid approaches remained, so the location was not created.");
-            return;
+                "No valid approaches could be mapped. The location and Kafka device will still be imported for event collection.");
         }
 
         plan.Locations.Add(new CflMappedLocation
         {
             Location = location,
             JurisdictionName = agencies.SingleOrDefault() ?? DefaultJurisdictionName,
-            ControllerConfiguration = controllerConfiguration
+            ControllerConfiguration = controllerConfiguration,
+            HasIncompleteConfiguration = detectorRows.Count != rows.Count
         });
     }
 
@@ -415,18 +413,17 @@ public sealed class CflConfigurationMapper
                 CflImportIssueSeverity.Warning,
                 "missing-detector-channel",
                 signalId,
-                "One or more detector rows without detector_channel were skipped.");
-            return false;
+                "One or more detectors without detector_channel were omitted; usable approach configuration was retained.");
         }
 
         if (!TryMapDirection(row.ApproachDirection, out var direction))
         {
             AddIssueOnce(
                 plan,
-                CflImportIssueSeverity.Error,
+                CflImportIssueSeverity.Warning,
                 "invalid-direction",
                 signalId,
-                $"Unsupported approach_direction '{row.ApproachDirection}' caused one or more detector rows to be skipped.");
+                $"Unsupported approach_direction '{row.ApproachDirection}' caused one or more approach/detector rows to be omitted.");
             return false;
         }
 
@@ -434,25 +431,26 @@ public sealed class CflConfigurationMapper
         {
             AddIssueOnce(
                 plan,
-                CflImportIssueSeverity.Error,
+                CflImportIssueSeverity.Warning,
                 "invalid-lane-phase",
                 signalId,
-                $"Invalid lane_phase '{row.LanePhase}' caused one or more detector rows to be skipped.");
+                $"Invalid lane_phase '{row.LanePhase}' caused one or more approach/detector rows to be omitted.");
             return false;
         }
 
-        if (!TryParsePhase(row.DetectorPhase, out var detectorPhase))
+        var hasDetectorPhase = TryParsePhase(row.DetectorPhase, out var detectorPhase);
+        if (!hasDetectorPhase)
         {
             AddIssueOnce(
                 plan,
-                CflImportIssueSeverity.Error,
+                CflImportIssueSeverity.Warning,
                 "invalid-detector-phase",
                 signalId,
-                $"Invalid detector_phase '{row.DetectorPhase}' caused one or more detector rows to be skipped.");
-            return false;
+                $"Invalid detector_phase '{row.DetectorPhase}' caused one or more detectors to be omitted; the lane-phase approach was retained.");
         }
 
-        if (lanePhase.HasUnsupportedRightSuffix || detectorPhase.HasUnsupportedRightSuffix)
+        var hasDetector = row.DetectorChannel.HasValue && hasDetectorPhase;
+        if (lanePhase.HasUnsupportedRightSuffix || (hasDetector && detectorPhase.HasUnsupportedRightSuffix))
         {
             AddIssueOnce(
                 plan,
@@ -489,10 +487,10 @@ public sealed class CflConfigurationMapper
             }
         }
 
-        var detectorUsesSecondaryLanePhase = permissivePhase.HasValue &&
+        var detectorUsesSecondaryLanePhase = hasDetector && permissivePhase.HasValue &&
                                              lanePhase.Number != detectorPhase.Number &&
                                              permissivePhase.Value.Number == detectorPhase.Number;
-        if (lanePhase.Number != detectorPhase.Number)
+        if (hasDetector && lanePhase.Number != detectorPhase.Number)
         {
             AddIssueOnce(
                 plan,
@@ -506,9 +504,9 @@ public sealed class CflConfigurationMapper
                     : "A detector_phase matched neither lane_phase nor lane_phase2; the detector was assigned to detector_phase and the row requires manual phase review.");
         }
 
-        var approachPhase = lanePhase.Number == detectorPhase.Number
-            ? lanePhase
-            : detectorPhase;
+        var approachPhase = hasDetector && lanePhase.Number != detectorPhase.Number
+            ? detectorPhase
+            : lanePhase;
         if (detectorUsesSecondaryLanePhase ||
             permissivePhase?.Number == approachPhase.Number)
         {
@@ -591,7 +589,7 @@ public sealed class CflConfigurationMapper
             row,
             direction,
             lanePhase,
-            detectorPhase,
+            hasDetectorPhase ? detectorPhase : null,
             approachPhase,
             permissivePhase,
             pedestrianPhase,
@@ -698,7 +696,8 @@ public sealed class CflConfigurationMapper
         CflImportPlan plan)
     {
         var orderedRows = rows
-            .OrderBy(row => row.Source.DetectorChannel)
+            .OrderByDescending(row => row.HasDetector)
+            .ThenBy(row => row.Source.DetectorChannel)
             .ThenBy(row => row.Source.LaneNumber)
             .ThenBy(row => row.Source.DistanceToStopBar)
             .ThenBy(row => row.Movement)
@@ -748,7 +747,7 @@ public sealed class CflConfigurationMapper
             CreatedBy = "DatabaseInstaller.import-cfl-config"
         };
 
-        var detectorGroups = orderedRows.GroupBy(row => new DetectorKey(
+        var detectorGroups = orderedRows.Where(row => row.HasDetector).GroupBy(row => new DetectorKey(
             row.Source.DetectorChannel!.Value,
             row.Source.LaneNumber,
             row.Source.DistanceToStopBar,
@@ -1188,7 +1187,7 @@ public sealed class CflConfigurationMapper
         CflAtspmConfigurationRow Source,
         DirectionTypes Direction,
         CflPhase LanePhase,
-        CflPhase DetectorPhase,
+        CflPhase? DetectorPhase,
         CflPhase ApproachPhase,
         CflPhase? PermissivePhase,
         CflPhase? PedestrianPhase,
@@ -1196,6 +1195,7 @@ public sealed class CflConfigurationMapper
         MovementTypes Movement,
         DetectionHardwareTypes Hardware)
     {
+        public bool HasDetector => Source.DetectorChannel.HasValue && DetectorPhase.HasValue;
         public HashSet<DetectionTypes> DetectionTypes { get; } = new();
     }
 }

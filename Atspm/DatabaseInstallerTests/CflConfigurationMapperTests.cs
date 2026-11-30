@@ -254,6 +254,90 @@ public class CflConfigurationMapperTests
         Assert.Equal("76.15G", controllerConfiguration.Firmware);
     }
 
+    [Theory]
+    [InlineData("D5I-5029", null, null, 0)]
+    [InlineData("D5I-5023", "4", "4", 1)]
+    public void Map_RetainsPartialLocationsAndUsableApproaches(
+        string signalId, string? lanePhase, string? detectorPhase, int approachCount)
+    {
+        var row = CreateRow() with
+        {
+            SignalId = signalId,
+            LanePhase = lanePhase,
+            DetectorPhase = detectorPhase,
+            DetectorChannel = null
+        };
+
+        var plan = new CflConfigurationMapper().Map(new[] { row }, EffectiveDate);
+
+        var mapped = Assert.Single(plan.Locations);
+        Assert.Equal(signalId.Replace("-", string.Empty), mapped.Location.LocationIdentifier);
+        Assert.True(mapped.HasIncompleteConfiguration);
+        Assert.Equal(approachCount, mapped.Location.Approaches.Count);
+        Assert.Empty(mapped.Location.Approaches.SelectMany(approach => approach.Detectors));
+        if (approachCount > 0)
+        {
+            var approach = Assert.Single(mapped.Location.Approaches);
+            Assert.Equal(4, approach.ProtectedPhaseNumber);
+            Assert.Equal(DirectionTypes.NW, approach.DirectionTypeId);
+            Assert.Equal(row.ApproachSpeedLimit, approach.Mph);
+        }
+
+        Assert.Contains(plan.Issues, issue => issue.Code == "no-valid-detectors");
+        Assert.All(plan.Issues, issue => Assert.Equal(CflImportIssueSeverity.Warning, issue.Severity));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid")]
+    public void Map_OmitsInvalidDetectorsWhileRetainingLanePhaseApproach(string? detectorPhase)
+    {
+        var plan = new CflConfigurationMapper().Map(
+            new[] { CreateRow() with { DetectorPhase = detectorPhase, LanePhase2 = "2" } },
+            EffectiveDate);
+
+        var mapped = Assert.Single(plan.Locations);
+        var approach = Assert.Single(mapped.Location.Approaches);
+        Assert.Equal(5, approach.ProtectedPhaseNumber);
+        Assert.Equal(2, approach.PermissivePhaseNumber);
+        Assert.Empty(approach.Detectors);
+        Assert.True(mapped.HasIncompleteConfiguration);
+        Assert.Contains(plan.Issues, issue => issue.Code == "invalid-detector-phase");
+        Assert.All(plan.Issues, issue => Assert.Equal(CflImportIssueSeverity.Warning, issue.Severity));
+    }
+
+    [Fact]
+    public void Map_PartialRowsDoNotCreateDetectorsOrAffectAdvanceCountSelection()
+    {
+        var valid = CreateAdvanceRow(1, 2, 100);
+        var plan = new CflConfigurationMapper().Map(new[]
+        {
+            valid,
+            valid with { DetectorChannel = null, DistanceToStopBar = 300 },
+            valid with { DetectorChannel = 3, DetectorPhase = null, DistanceToStopBar = 500 }
+        }, EffectiveDate);
+
+        var mapped = Assert.Single(plan.Locations);
+        var detector = Assert.Single(Assert.Single(mapped.Location.Approaches).Detectors);
+        Assert.Equal(2, detector.DetectorChannel);
+        Assert.Contains(detector.DetectionTypes, type => type.Id == DetectionTypes.AC);
+        Assert.True(mapped.HasIncompleteConfiguration);
+        Assert.DoesNotContain(plan.Issues, issue => issue.Code == "no-valid-detectors");
+    }
+
+    [Fact]
+    public void Map_InvalidApproachConfigurationStillRetainsLocation()
+    {
+        var plan = new CflConfigurationMapper().Map(
+            new[] { CreateRow() with { ApproachDirection = "unknown" } }, EffectiveDate);
+
+        var mapped = Assert.Single(plan.Locations);
+        Assert.Empty(mapped.Location.Approaches);
+        Assert.True(mapped.HasIncompleteConfiguration);
+        Assert.Contains(plan.Issues, issue => issue.Code == "no-valid-approaches");
+        Assert.All(plan.Issues, issue => Assert.Equal(CflImportIssueSeverity.Warning, issue.Severity));
+    }
+
     [Fact]
     public void Map_AssignsAdvanceCountOnlyToFurthestPositiveDetectorPerLane()
     {
@@ -963,6 +1047,158 @@ public class CflConfigurationMapperTests
         Assert.Equal(pedestrianApproachId, pedestrian.Id);
         Assert.Equal(8, pedestrian.ProtectedPhaseNumber);
         Assert.Equal(5, pedestrian.PedestrianPhaseNumber);
+    }
+
+    [Theory]
+    [InlineData("D5I-5029", false)]
+    [InlineData("D5I-5023", true)]
+    public async Task ImportRowsAsync_PartialLocationCreatesKafkaDeviceIdempotently(
+        string signalId, bool hasApproach)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var context = new ConfigContext(
+            new DbContextOptionsBuilder<ConfigContext>().UseSqlite(connection).Options);
+        await context.Database.EnsureCreatedAsync();
+        var row = CreateRow() with
+        {
+            SignalId = signalId,
+            LanePhase = hasApproach ? "4" : null,
+            DetectorPhase = hasApproach ? "4" : null,
+            DetectorChannel = null
+        };
+        var configuration = new ImportCflConfigCommandConfiguration
+        {
+            EffectiveDate = EffectiveDate,
+            Strict = true,
+            DryRun = true
+        };
+        var preview = await CreateImportService(context, configuration).ImportRowsAsync(new[] { row });
+        Assert.Equal(1, preview.InsertCount);
+        Assert.Empty(await context.Locations.ToListAsync());
+        Assert.Empty(await context.Devices.ToListAsync());
+
+        configuration.DryRun = false;
+        var service = CreateImportService(context, configuration);
+        var result = await service.ImportRowsAsync(new[] { row });
+        Assert.Equal(1, result.InsertCount);
+        var location = await context.Locations.Include(item => item.Approaches).SingleAsync();
+        Assert.Equal(hasApproach ? 1 : 0, location.Approaches.Count);
+        Assert.Empty(await context.Detectors.ToListAsync());
+        var device = await context.Devices.Include(item => item.DeviceConfiguration)
+            .SingleAsync(item => item.DeviceIdentifier == "KAFKA-" + signalId.Replace("-", string.Empty));
+        Assert.Equal(location.Id, device.LocationId);
+        Assert.Equal(TransportProtocols.Kafka, device.DeviceConfiguration.Protocol);
+        Assert.Equal(DeviceStatus.Active, device.DeviceStatus);
+        Assert.True(device.LoggingEnabled);
+        var deviceId = device.Id;
+
+        context.ChangeTracker.Clear();
+        var repeated = await service.ImportRowsAsync(new[] { row });
+        Assert.Equal(0, repeated.InsertCount);
+        Assert.Equal(1, repeated.UnchangedCount);
+        Assert.Single(await context.Locations.ToListAsync());
+        Assert.Single(await context.Devices.Where(item => item.Id == deviceId).ToListAsync());
+        Assert.Equal(2, await context.Devices.CountAsync());
+    }
+
+    [Theory]
+    [InlineData("update")]
+    [InlineData("version")]
+    public async Task ImportRowsAsync_PartialFeedPreservesExistingConfigurationAndRepairsMissingKafkaDevice(
+        string mode)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var context = new ConfigContext(
+            new DbContextOptionsBuilder<ConfigContext>().UseSqlite(connection).Options);
+        await context.Database.EnsureCreatedAsync();
+        await CreateImportService(context, new ImportCflConfigCommandConfiguration
+        {
+            EffectiveDate = EffectiveDate
+        }).ImportRowsAsync(new[] { CreateRow(), CreateAdvanceRow(2, 2, 150) });
+        var location = await context.Locations.Include(item => item.Approaches)
+            .ThenInclude(approach => approach.Detectors).SingleAsync();
+        var locationId = location.Id;
+        var approachIds = location.Approaches.Select(approach => approach.Id).OrderBy(id => id).ToArray();
+        var detectorIds = location.Approaches.SelectMany(approach => approach.Detectors)
+            .Select(detector => detector.Id).OrderBy(id => id).ToArray();
+        foreach (var approach in location.Approaches)
+        {
+            approach.Description = "Manually repaired approach";
+        }
+        context.Devices.Remove(await context.Devices.SingleAsync(device => device.DeviceIdentifier == "KAFKA-SEM1005"));
+        await context.SaveChangesAsync();
+        context.ChangeTracker.Clear();
+
+        var result = await CreateImportService(context, new ImportCflConfigCommandConfiguration
+        {
+            Mode = mode,
+            EffectiveDate = EffectiveDate.AddDays(1),
+            Strict = true
+        }).ImportRowsAsync(new[] { CreateRow() with { DetectorChannel = null, Name = "Changed source name" } });
+
+        Assert.Equal(0, result.UpdateCount);
+        Assert.Equal(0, result.VersionCount);
+        Assert.Equal(1, result.UnchangedCount);
+        location = await context.Locations.Include(item => item.Approaches)
+            .ThenInclude(approach => approach.Detectors).SingleAsync();
+        Assert.Equal(locationId, location.Id);
+        Assert.Equal("US 17/92", location.PrimaryName);
+        Assert.Equal(approachIds, location.Approaches.Select(approach => approach.Id).OrderBy(id => id));
+        Assert.Equal(detectorIds, location.Approaches.SelectMany(approach => approach.Detectors)
+            .Select(detector => detector.Id).OrderBy(id => id));
+        Assert.All(location.Approaches, approach => Assert.Equal("Manually repaired approach", approach.Description));
+        var device = await context.Devices.SingleAsync(item => item.DeviceIdentifier == "KAFKA-SEM1005");
+        Assert.Equal(locationId, device.LocationId);
+        Assert.True(device.LoggingEnabled);
+        Assert.Equal(DeviceStatus.Active, device.DeviceStatus);
+    }
+
+    [Theory]
+    [InlineData("update")]
+    [InlineData("version")]
+    public async Task ImportRowsAsync_CompleteFeedUpgradesPartialLocationWithoutDuplicatingDevices(string mode)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var context = new ConfigContext(
+            new DbContextOptionsBuilder<ConfigContext>().UseSqlite(connection).Options);
+        await context.Database.EnsureCreatedAsync();
+        var complete = CreateRow() with { PedestrianPhase = "P5" };
+        await CreateImportService(context, new ImportCflConfigCommandConfiguration
+        {
+            EffectiveDate = EffectiveDate
+        }).ImportRowsAsync(new[] { complete with { DetectorChannel = null } });
+        var originalApproachId = (await context.Approaches.SingleAsync()).Id;
+        var deviceIds = await context.Devices.Select(device => device.Id).OrderBy(id => id).ToArrayAsync();
+        context.ChangeTracker.Clear();
+
+        var service = CreateImportService(context, new ImportCflConfigCommandConfiguration
+        {
+            Mode = mode,
+            EffectiveDate = EffectiveDate.AddDays(1)
+        });
+        var result = await service.ImportRowsAsync(new[] { complete });
+        Assert.Equal(mode == "update" ? 1 : 0, result.UpdateCount);
+        Assert.Equal(mode == "version" ? 1 : 0, result.VersionCount);
+        var latest = await context.Locations.Include(item => item.Approaches)
+            .ThenInclude(approach => approach.Detectors).OrderByDescending(item => item.Start).FirstAsync();
+        var approach = Assert.Single(latest.Approaches);
+        Assert.Equal(5, approach.PedestrianPhaseNumber);
+        Assert.Single(approach.Detectors);
+        if (mode == "update")
+        {
+            Assert.Equal(originalApproachId, approach.Id);
+        }
+        Assert.Equal(deviceIds, await context.Devices.Select(device => device.Id).OrderBy(id => id).ToArrayAsync());
+        Assert.All(await context.Devices.ToListAsync(), device => Assert.Equal(latest.Id, device.LocationId));
+
+        context.ChangeTracker.Clear();
+        var repeated = await service.ImportRowsAsync(new[] { complete });
+        Assert.Equal(0, repeated.UpdateCount);
+        Assert.Equal(0, repeated.VersionCount);
+        Assert.Equal(1, repeated.UnchangedCount);
     }
 
     private static ImportCflConfigHostedService CreateImportService(

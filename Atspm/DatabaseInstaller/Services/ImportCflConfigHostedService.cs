@@ -344,6 +344,14 @@ public sealed class ImportCflConfigHostedService : IHostedService
                 continue;
             }
 
+            if (mappedLocation.HasIncompleteConfiguration)
+            {
+                _logger.LogWarning(
+                    "Preserving existing configuration for {LocationIdentifier} because the CFL approach/detector configuration is incomplete. Missing Kafka devices will still be provisioned.",
+                    mappedLocation.Location.LocationIdentifier);
+                continue;
+            }
+
             if (CflConfigurationMapper.AreEquivalent(mappedLocation, latest))
             {
                 continue;
@@ -906,7 +914,9 @@ public sealed class ImportCflConfigHostedService : IHostedService
     }
 
     private static bool IsPedestrianConfiguration(Approach approach) =>
-        approach.Detectors.Count == 0 && approach.PedestrianPhaseNumber.HasValue;
+        approach.Detectors.Count == 0 &&
+        approach.PedestrianPhaseNumber.HasValue &&
+        approach.Description?.Contains(" PED ONLY ", StringComparison.Ordinal) == true;
 
     private void SynchronizeDetectors(Approach target, IEnumerable<Detector> mappedDetectors)
     {
